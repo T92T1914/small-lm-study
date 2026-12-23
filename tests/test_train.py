@@ -237,20 +237,35 @@ def test_a_finished_checkpoint_exits_at_once_and_leaves_the_lock_alone(tmp_path,
     args = ("--lock-file", str(lock), "--idle-minutes", "20")
 
     # A checkpoint one step short of the end goes through every check and is refused by the lock.
-    torch.save({"config": asdict(cfg), "step": 0}, tmp_path / "c.pt")
+    from slm.data.shards import read_header
+
+    written = [(big_shard.name, read_header(big_shard))]
+    torch.save({"config": asdict(cfg), "step": 0, "shards": written}, tmp_path / "c.pt")
     assert run_script(mod, tmp_path, big_shard, *args) == mod.NOT_STARTED
     assert "other holds the lock" in capsys.readouterr().out
 
     # The same configuration at its last step returns 0 before any check.
-    torch.save({"config": asdict(cfg), "step": 1}, tmp_path / "c.pt")
+    torch.save({"config": asdict(cfg), "step": 1, "shards": written}, tmp_path / "c.pt")
     assert run_script(mod, tmp_path, big_shard, *args) == mod.FINISHED
     assert "already finished at step 1" in capsys.readouterr().out
     assert lock.read_text(encoding="utf-8") == busy
 
     # A finished checkpoint of another configuration is not taken for this one.
-    torch.save({"config": asdict(mod.TrainConfig(model=mod.SIZES["S1"], total_steps=1, seed=1)), "step": 1},
-               tmp_path / "c.pt")
+    torch.save({"config": asdict(mod.TrainConfig(model=mod.SIZES["S1"], total_steps=1, seed=1)), "step": 1,
+                "shards": written}, tmp_path / "c.pt")
     assert run_script(mod, tmp_path, big_shard, *args) == mod.NOT_STARTED
+    assert lock.read_text(encoding="utf-8") == busy
+
+    # Nor is one written over other shards.
+    torch.save({"config": asdict(cfg), "step": 1, "shards": [(big_shard.name, 1)]}, tmp_path / "c.pt")
+    assert run_script(mod, tmp_path, big_shard, *args) == mod.NOT_STARTED
+
+    # A file that cannot be read is logged before the error ends the script.
+    (tmp_path / "c.pt").write_bytes(b"not a checkpoint")
+    log_file = tmp_path / "run.log"
+    with pytest.raises(Exception):
+        run_script(mod, tmp_path, big_shard, *args, "--log-file", str(log_file))
+    assert "error:" in log_file.read_text(encoding="utf-8")
     assert lock.read_text(encoding="utf-8") == busy
 
 

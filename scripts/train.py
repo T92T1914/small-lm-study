@@ -113,11 +113,15 @@ def main(argv: list[str] | None = None) -> int:
                 fh.write(stamped + "\n")
 
     cfg = TrainConfig(model=SIZES[args.size], total_steps=args.steps, seed=args.seed, compile=args.compile)
-    done = finished_step(args.checkpoint, cfg)
+    shards = shard_paths(list(args.shards))
+    try:
+        done = finished_step(args.checkpoint, cfg, shards)
+    except BaseException as exc:
+        log(f"error: {exc!r}")
+        raise
     if done is not None:
         log(f"already finished at step {done}, nothing to do")
         return FINISHED
-    shards = shard_paths(list(args.shards))
     why_not = preflight(args, cfg, shards)
     if why_not:
         log(f"not started: {why_not}")
