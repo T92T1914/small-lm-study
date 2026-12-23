@@ -22,7 +22,7 @@ For the main run, the reference points are a validation loss of about 3.29 after
 | --- | --- | --- |
 | 1 | Environment, the model checked against OpenAI GPT-2 124M reference logits, an overfit test, an environment record in every results file, CPU tests in CI | Done. The locked environment, CPU tests in CI, the model checked against OpenAI GPT-2 124M logits ([model correctness](docs/model-correctness.md)) and the [environment record](docs/environment-record.md) exist |
 | 2 | Protocol committed before any training result, with a cap on test set scorings | Done. [`PROTOCOL.md`](PROTOCOL.md) holds the hypotheses, metrics, seeds, power calculation and caps, and a guard logs every test set scoring |
-| 3 | FineWeb and FineWeb-Edu as GPT-2 tokens, evaluation set hashes, the 13 gram scan, a data card for each dataset | Not started |
+| 3 | FineWeb and FineWeb-Edu as GPT-2 tokens, evaluation set hashes, the 13 gram scan, a data card for each dataset | Done. The token shards download without an account at pinned commits, each file is checked against the SHA-256 the Hub records and the hashes are committed, and each source has a data card ([FineWeb](docs/data/fineweb.md), [FineWeb-Edu](docs/data/fineweb-edu.md), [evaluation sets](docs/data/eval-sets.md)). The 13 gram scan is tested on planted overlaps, and its run over the training data belongs to step 7 |
 | 4 | Performance model with committed throughput predictions, and a training runner that stops at a checkpoint and resumes | Not started |
 | 5 | Scaling sweep and seed replicas | Not started |
 | 6 | Main run of 10 billion tokens and the FineWeb-Edu arm | Not started |
@@ -41,6 +41,18 @@ python -m pytest -q
 ```
 
 Tests marked `gpu` are skipped on a machine without a CUDA device. Continuous integration runs the rest on Linux with the CPU build of torch.
+
+## Data
+
+The training data is about 26 GB of token shards, downloaded at a throttled 20 MB per second and kept outside the repository. Set `SLM_DATA_DIR` to the folder for them, or leave it unset to use `data/shards/`, which git ignores.
+
+```
+python scripts/download_data.py fineweb
+python scripts/download_data.py fineweb-edu
+python scripts/hash_eval_sets.py
+```
+
+Each command checks every file against the SHA-256 the Hugging Face Hub records and writes the hashes under `data/hashes/`, so `git diff` shows any change from the committed copies.
 
 ## Hardware
 
