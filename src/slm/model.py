@@ -30,6 +30,7 @@ class GPTConfig:
     n_layer: int = 12
     n_head: int = 12
     n_embd: int = 768
+    mlp: bool = True  # False gives the attention only model of the protocol's chapter 9
 
     def __post_init__(self):
         if self.n_embd % self.n_head:
@@ -71,11 +72,16 @@ class Block(nn.Module):
         super().__init__()
         self.ln_1 = nn.LayerNorm(config.n_embd, eps=1e-5)
         self.attn = CausalSelfAttention(config)
-        self.ln_2 = nn.LayerNorm(config.n_embd, eps=1e-5)
-        self.mlp = MLP(config)
+        if config.mlp:
+            self.ln_2 = nn.LayerNorm(config.n_embd, eps=1e-5)
+            self.mlp = MLP(config)
+        else:
+            self.ln_2 = self.mlp = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.attn(self.ln_1(x))
+        if self.mlp is None:
+            return x
         return x + self.mlp(self.ln_2(x))
 
 
@@ -92,8 +98,9 @@ class GPT(nn.Module):
         self.apply(self._init_weights)
 
     def _init_weights(self, module: nn.Module) -> None:
-        # GPT-2 initialization: normal with std 0.02, and the two projections
-        # that write into the residual stream scaled by 1/sqrt(2 * n_layer).
+        # GPT-2 initialization: normal with std 0.02, and the projections that
+        # write into the residual stream scaled by 1/sqrt(2 * n_layer). A model
+        # with no MLP keeps the same scale, so it shares the recipe unchanged.
         if isinstance(module, nn.Linear):
             std = 0.02
             if getattr(module, "residual_scale", False):

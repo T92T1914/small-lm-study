@@ -48,6 +48,8 @@ SIZES = {
     "S2": GPTConfig(n_layer=8, n_head=8, n_embd=512, vocab_size=PADDED_VOCAB),
     "S3": GPTConfig(n_layer=10, n_head=10, n_embd=640, vocab_size=PADDED_VOCAB),
     "S4": GPTConfig(n_layer=12, n_head=12, n_embd=768, vocab_size=PADDED_VOCAB),
+    # The two layer attention only model of the protocol's chapter 9.
+    "A2": GPTConfig(n_layer=2, n_head=8, n_embd=512, vocab_size=PADDED_VOCAB, mlp=False),
 }
 FINISHED, STOPPED, NOT_STARTED = 0, 3, 4
 MAX_MINUTES = LOCK_HOURS * 60 - 10  # room inside the lock's hours for compiling and saving
