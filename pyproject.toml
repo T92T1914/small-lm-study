@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "small-lm-study"
+version = "0.0.0"
+description = "Measured studies of a GPT-2 124M shaped language model trained on one RTX 4090"
+requires-python = ">=3.11"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = [
+    "gpu: needs a CUDA device, skipped when none is present",
+]
