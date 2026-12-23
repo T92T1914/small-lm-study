@@ -29,6 +29,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from slm.envrecord import environment_record, write_results  # noqa: E402
 from slm.flops import RTX_4090_BF16_TFLOPS  # noqa: E402
+from slm.machine import append_lock, heavy_job_blocker  # noqa: E402
 from slm.envrecord import RESULTS_DIR  # noqa: E402
 from slm.timing import cuda_timer, repeats_for, sample_until_stable  # noqa: E402
 
@@ -94,17 +95,32 @@ def layer_share(shapes: dict[str, dict], n_layer: int, ceiling: float) -> float:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--rows", type=int, default=16 * 1024, help="tokens per micro batch")
+    ap.add_argument("--lock-file", type=Path)
+    ap.add_argument("--job-name", default="small-lm-study")
+    ap.add_argument("--defer-to", action="append", default=[])
+    ap.add_argument("--idle-minutes", type=float, default=0.0)
+    ap.add_argument("--block-process", action="append", default=[])
     args = ap.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("needs a CUDA device")
     name = f"gemm-{date.today().isoformat()}"
     if (RESULTS_DIR / f"{name}.json").exists():
         raise SystemExit(f"results/{name}.json exists and is never overwritten")
+    blocker = heavy_job_blocker(args.lock_file, args.job_name, args.defer_to, args.idle_minutes, args.block_process)
+    if blocker:
+        print(f"not started: {blocker}")
+        return 4
     environment = environment_record()
     torch.cuda.reset_peak_memory_stats()
-    ceiling = {f"square_{s}": time_shape(s, s, s) for s in (4096, 8192, 16384)}
-    model = {size: {name: time_shape(*shape) for name, shape in model_shapes(d, args.rows).items()}
-             for size, d in SIZES.items()}
+    if args.lock_file:
+        append_lock(args.lock_file, "busy", args.job_name, "GEMM microbenchmark")
+    try:
+        ceiling = {f"square_{s}": time_shape(s, s, s) for s in (4096, 8192, 16384)}
+        model = {size: {shape_name: time_shape(*shape) for shape_name, shape in model_shapes(d, args.rows).items()}
+                 for size, d in SIZES.items()}
+    finally:
+        if args.lock_file:
+            append_lock(args.lock_file, "free", args.job_name, "GEMM microbenchmark done")
     environment["peak_memory_bytes"] = torch.cuda.max_memory_allocated()
     best = max(v["tflops"] for v in ceiling.values())
     shares = {size: layer_share(model[size], cfg_layers, best) for size, cfg_layers in LAYERS.items()}

@@ -96,3 +96,46 @@ def test_committed_prediction_table_matches_the_model():
         assert got[:6] == pytest.approx([round(w, 2) for w in want[:6]], abs=0.006), p.name
         assert got[6:8] == [round(w, -2) for w in want[6:8]], p.name
         assert got[8:] == [round(w) for w in want[8:]], p.name
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        del sys.modules[name]
+    return mod
+
+
+def test_end_to_end_accounting_matches_the_performance_model():
+    mod = load("measure_throughput")
+    from slm import perfmodel
+
+    assert mod.end_to_end(2.0, 524_288, 0.0, 0.0, 0.0) == pytest.approx(524_288 / 2.0)
+    # The model's overheads, written as measured seconds, give back its end to end figure.
+    p = perfmodel.predict("S4", SWEEP["S4"])
+    step = 524_288 / p.tokens_per_second
+    validation = perfmodel.EVAL_SHARE * 250 * step / (1 - perfmodel.EVAL_SHARE)
+    startup = perfmodel.RESTART_SHARE * mod.SEGMENT_SECONDS
+    checkpoint = perfmodel.CHECKPOINT_SHARE * mod.SEGMENT_SECONDS
+    assert mod.end_to_end(step, 524_288, startup, validation, checkpoint) == pytest.approx(
+        p.end_to_end_tokens_per_second, rel=0.002)
+    assert mod.miss(130.0, 100.0)["over_25_percent"] and not mod.miss(80.0, 100.0)["over_25_percent"]
+
+
+def test_heavy_jobs_refuse_a_busy_machine(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from slm import machine
+
+    lock = tmp_path / "heavy.lock"
+    lock.write_text(f"busy other {datetime.now():%Y-%m-%d %H:%M} CST\n", encoding="utf-8")
+    assert "other holds" in machine.heavy_job_blocker(lock, "me")
+    monkeypatch.setattr(machine, "running_processes", lambda: {"game.exe"})
+    assert "game.exe is running" in machine.heavy_job_blocker(None, "me", block_process=["Game.exe"])
+    monkeypatch.setattr(machine, "in_console_session", lambda: True)
+    monkeypatch.setattr(machine, "idle_seconds", lambda: 120.0)
+    assert "active 2.0 minutes ago" in machine.heavy_job_blocker(None, "me", idle_minutes=20)
+    assert machine.heavy_job_blocker(None, "me", idle_minutes=1) is None

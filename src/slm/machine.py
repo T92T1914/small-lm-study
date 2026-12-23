@@ -72,6 +72,32 @@ def lock_blocker(lock: Path, me: str, defer_to: Iterable[str] = (), now: datetim
     return None
 
 
+def heavy_job_blocker(lock: Path | None, me: str, defer_to: Iterable[str] = (), idle_minutes: float = 0.0,
+                      block_process: Iterable[str] = ()) -> str | None:
+    """Why heavy work may not start now, or None. Checks the lock, the user's last input and named processes."""
+    if lock is not None:
+        blocker = lock_blocker(lock, me, defer_to)
+        if blocker:
+            return blocker
+    if idle_minutes > 0:
+        if in_console_session() is not True:
+            return "this process does not run in the console session, so the last input time would mislead"
+        idle = idle_seconds()
+        if idle is None:
+            return "the last input time cannot be read here"
+        if idle < idle_minutes * 60:
+            return f"the machine's user was active {idle / 60:.1f} minutes ago"
+    names = {p.lower() for p in block_process}
+    if names:
+        running = running_processes()
+        if running is None:
+            return "the process list cannot be read"
+        found = sorted(names & running)
+        if found:
+            return f"{', '.join(found)} is running"
+    return None
+
+
 def zone_abbreviation() -> str:
     """The local time zone as letters, such as CST, also where the system names it in words."""
     name = time.tzname[time.localtime().tm_isdst]
