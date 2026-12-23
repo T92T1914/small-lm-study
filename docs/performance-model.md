@@ -52,6 +52,28 @@ The GEMM microbenchmark is predicted to give a ceiling of 150 TFLOPS on the best
 
 The training measurement, `scripts/measure_throughput.py`, trains a few hundred steps of each size with the segment runner's trainer. The short window figure excludes the first compiled step and the 10 after it and samples step times under the same stopping rule. A whole segment of 110 minutes for each size would take more than seven hours of the card, so the end to end figure is derived instead: the compile with the excluded steps, one validation pass and one checkpoint save are each timed once, and they are put into a segment of 110 minutes with validation every 250 steps under this model's accounting. The first segment of the scaling sweep checks that figure against wall time. Utilization is reported against the ceiling the GEMM benchmark measured and beside the rated figure. Both runs take the machine's lock and wait for a quiet machine, and both results files are compared with this table, with every miss over 25% of the measurement named. This paragraph was changed on December 23, 2026, after a review of the measurement script and before any timing ran.
 
+## Measurements of December 23, 2026
+
+Both runs used `main` at `100b219` on native Windows, with torch 2.15.0 for CUDA 13.2, Triton 3.9.0.post30, driver 621.47 and the card's 450 W power limit. The dispatcher chose the flash attention kernel. Each run took the machine's lock and started only after the same checks the training runner uses found the user away for more than 20 minutes and no game running. Both ran at below normal priority, as the machine's rules require of heavy jobs. Neither the checks nor the priority is stored in the results files. Every timing converged, within 50 to 56 samples. The files are `results/gemm-2026-12-23.json` and `results/throughput-2026-12-23.json`.
+
+The GEMM ceiling measured 160.6 TFLOPS on the square product of side 8192, against the predicted 150. Side 4096 gave 131.4 and side 16384 gave 154.6.
+
+| Size | Short window tokens/s, measured | Predicted | Miss, share of measured | End to end tokens/s, measured | Predicted | Miss | MFU, rated | MFU, measured ceiling | Layer share, measured | Predicted |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| S1 | 400,000 | 245,600 | 38.6% | 379,900 | 235,400 | 38.0% | 51% | 52% | 81% | 60% |
+| S2 | 255,200 | 175,600 | 31.2% | 244,700 | 168,300 | 31.2% | 55% | 57% | 95% | 68% |
+| S3 | 175,300 | 125,700 | 28.3% | 168,700 | 120,400 | 28.6% | 61% | 62% | 87% | 72% |
+| S4 | 118,200 | 92,000 | 22.2% | 113,500 | 88,200 | 22.3% | 62% | 63% | 89% | 76% |
+
+The head share measured 86%, 91%, 87% and 76% of the ceiling at S1 to S4, against 85% predicted at every size, so no head prediction missed by more than 25%. At the measured end to end rate of S4, the main run of 9,890,693,120 tokens takes about 24.2 hours of training, against the predicted 31.2.
+
+Every miss over 25% and its reason:
+
+1. Short window and end to end throughput at S1, S2 and S3, 28% to 39% too low, and both utilization columns of the prediction table, which scale with throughput and miss by the same shares. The predicted column against the ceiling used the predicted 150 TFLOPS. Against that same figure the measured utilization is 56%, 61%, 67% and 68% at S1 to S4. The products alone do not account for the throughput gap. At the short window rate, with the measured ceiling and shares in place of the predicted ones, the model's GEMM time falls by 18% of the gap at S1 and by 34% to 37% at S2 to S4. The rest of the gap lies in the attention, memory bound and optimizer terms: the measured step leaves 48% of their predicted time at S1 and 60% to 65% at the other sizes. The model counted the memory bound bytes as if `torch.compile` fused none of the elementwise work, and the constants table says fusion could lower them. That is the likely reason, inferred from these totals. No kernel trace was taken, so the split among the three terms is not measured.
+2. Layer product share at S1 and S2, 26% and 29% too low. The prediction had the share rise with the width. The measurement does not rise with the width: S2 at width 512 reached 95% and S4 at 768 reached 89%. Not explained.
+
+The end to end figures are derived from timed parts, as the section above describes, and the first segment of the sweep checks them against wall time. Validation was timed without the compiler: one pass over 10,485,760 tokens took 16.0 s at S1 and 41.8 s at S4. These are native Windows numbers only. No WSL2 run was made.
+
 ## Limits
 
-The model ignores the overlap of work on the card, the launch overhead of small kernels and the embedding lookups. The memory bound byte counts are estimates, not traces. The ceiling and the shares are guesses before measurement, and a miss in them carries into every row. The model says nothing about native Windows against WSL2, which the measurements will settle.
+The model ignores the overlap of work on the card, the launch overhead of small kernels and the embedding lookups. The memory bound byte counts are estimates, not traces. The ceiling and the shares are guesses before measurement, and a miss in them carries into every row. The model says nothing about native Windows against WSL2, and the measurements so far cover native Windows only.

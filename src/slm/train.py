@@ -14,17 +14,24 @@ A checkpoint holds everything the next segment needs to continue as if it
 had never stopped: the weights, the optimizer moments, the step, the data
 position and the state of every random number generator. It is written to a
 temporary file and renamed, so a crash never leaves half a checkpoint.
+
+The checkpoint also carries the run's history: the validation estimate
+every 250 steps, the wall time of every step, the bfloat16 weight files
+saved for the induction study with their hashes, one environment record
+for each segment and, at the last step, the loss over the whole validation
+shard. A results file is built from that history alone.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import random
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -159,6 +166,7 @@ class Trainer:
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     step: int = 0
     losses: list[float] = field(default_factory=list)
+    history: dict[str, Any] = field(default_factory=lambda: new_history())
 
     def __post_init__(self):
         random.seed(self.cfg.seed)
@@ -195,6 +203,7 @@ class Trainer:
             "config": asdict(self.cfg), "step": self.step, "losses": self.losses,
             "model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
             "loader": self.loader.state(), "shards": self.loader.identity(), "rng": rng_state(),
+            "history": self.history,
         }
         tmp = path.with_suffix(path.suffix + ".part")
         torch.save(state, tmp)
@@ -211,28 +220,35 @@ class Trainer:
         self.loader.load_state(state["loader"])
         set_rng_state(state["rng"])
         self.step, self.losses = state["step"], list(state["losses"])
+        self.history = state.get("history") or new_history()
 
 
-@torch.no_grad()
 @torch.no_grad()
 def validation_loss(model: GPT, path: Path, tokens: int, batch: int, device: str) -> float:
-    """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order, with no gradients kept."""
+    """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order, with no gradients kept.
+
+    The predictions come in sequences of the context length. When `tokens`
+    is not a multiple of it, the rest is scored as one shorter sequence.
+    """
     context = model.config.block_size
     data = load_tokens(Path(path))
-    sequences = tokens // context
-    if sequences * context + 1 > data.size:
+    if tokens + 1 > data.size:
         raise ValueError(f"{Path(path).name} holds fewer than {tokens} tokens")
+    sequences, rest = divmod(tokens, context)
     was_training = model.training
     model.eval()
     total, count = 0.0, 0
-    for first in range(0, sequences, batch):
-        n = min(batch, sequences - first)
-        chunk = torch.from_numpy(data[first * context:(first + n) * context + 1].astype(np.int64)).to(device)
-        x, y = chunk[:-1].view(n, context), chunk[1:].view(n, context)
+    pieces = [(first, min(batch, sequences - first), context) for first in range(0, sequences, batch)]
+    if rest:
+        pieces.append((sequences, 1, rest))
+    for first, n, length in pieces:
+        start = first * context
+        chunk = torch.from_numpy(data[start:start + n * length + 1].astype(np.int64)).to(device)
+        x, y = chunk[:-1].view(n, length), chunk[1:].view(n, length)
         with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
             _, loss = model(x, y)
-        total += loss.item() * n * context
-        count += n * context
+        total += loss.item() * n * length
+        count += n * length
     model.train(was_training)
     return total / count
 
@@ -291,19 +307,174 @@ def finished_step(checkpoint: Path, cfg: TrainConfig, shards: list[Path]) -> int
     return int(step)
 
 
-def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callable[[str], None] = print) -> str:
-    """Train until the last step or a stop, then save. Returns why the segment ended."""
+def new_history() -> dict[str, Any]:
+    return {"validation": [], "step_seconds": [], "weights": [], "segments": [], "final_validation": None}
+
+
+VALIDATION_EVERY = 250
+VALIDATION_TOKENS = 10_485_760
+
+
+@dataclass
+class RunRecords:
+    """What a run records besides its checkpoint: validation losses and weight files for the induction study.
+
+    `final_tokens` of None means the whole validation shard, every token
+    but the first as a target.
+    """
+
+    val_shard: Path | None = None
+    val_every: int = VALIDATION_EVERY
+    val_tokens: int = VALIDATION_TOKENS
+    final_tokens: int | None = None
+    weights_dir: Path | None = None
+    weight_steps: frozenset[int] = frozenset()
+
+
+def whole_shard_tokens(path: Path) -> int:
+    """Every prediction a shard allows: each token but the first is a target once."""
+    return load_tokens(Path(path)).size - 1
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def save_weights(trainer: Trainer, path: Path) -> str:
+    """Write the model's weights in bfloat16 under a temporary name, rename it, and return its SHA-256."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # lm_head.weight is tied to wte.weight, so it is stored once. Load with load_state_dict(strict=False).
+    weights = {k: v.detach().to("cpu", torch.bfloat16) for k, v in trainer.model.state_dict().items()
+               if k != "lm_head.weight"}
+    tmp = path.with_suffix(path.suffix + ".part")
+    torch.save({"step": trainer.step, "config": asdict(trainer.cfg), "model": weights}, tmp)
+    os.replace(tmp, path)
+    return sha256_file(path)
+
+
+def record_settings(records: RunRecords) -> dict[str, Any]:
+    """What a run promised to record, kept in its checkpoint so a later segment cannot change it."""
+    shard = None
+    if records.val_shard is not None:
+        shard = {"name": Path(records.val_shard).name, "sha256": sha256_file(Path(records.val_shard))}
+    return {"val_shard": shard, "val_every": records.val_every, "val_tokens": records.val_tokens,
+            "final_tokens": records.final_tokens, "weights": records.weights_dir is not None,
+            "weight_steps": sorted(records.weight_steps)}
+
+
+def _record(trainer: Trainer, records: RunRecords, log: Callable[[str], None]) -> None:
+    """Take the records due at the trainer's current step, once each."""
+    step, history = trainer.step, trainer.history
+    if records.val_shard is not None and step % records.val_every == 0 and \
+            all(v["step"] != step for v in history["validation"]):
+        started = time.perf_counter()
+        loss = validation_loss(trainer.model, records.val_shard, records.val_tokens, trainer.cfg.micro_batch,
+                               trainer.device)
+        history["validation"].append({"step": step, "loss": loss, "tokens": records.val_tokens,
+                                      "seconds": time.perf_counter() - started})
+        log(f"step {step} validation loss {loss:.4f}")
+    if records.weights_dir is not None and step in records.weight_steps and \
+            all(w["step"] != step for w in history["weights"]):
+        path = Path(records.weights_dir) / f"step_{step:06d}.pt"
+        history["weights"].append({"step": step, "file": path.name, "sha256": save_weights(trainer, path)})
+
+
+def _sync(device: str) -> None:
+    if device == "cuda":
+        torch.cuda.synchronize()
+
+
+def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callable[[str], None] = print,
+                records: RunRecords | None = None, environment: dict[str, Any] | None = None) -> str:
+    """Train until the last step or a stop, take the records due on the way, then save. Returns why the segment ended."""
+    records = records or RunRecords()
     if Path(checkpoint).exists():
         trainer.load(checkpoint)
         log(f"resumed at step {trainer.step}")
+    settings = record_settings(records)
+    promised = trainer.history.setdefault("records", settings)
+    if promised != settings:
+        raise ValueError(f"this segment would record {settings}, the run began with {promised}")
+    segment = {"environment": environment, "start_step": trainer.step}
+    started = time.perf_counter()
+    if trainer.device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    _record(trainer, records, log)
     why = "finished"
     while trainer.step < trainer.cfg.total_steps:
+        _sync(trainer.device)
+        t0 = time.perf_counter()
         loss = trainer.train_step()
+        _sync(trainer.device)  # the optimizer step is queued after the last loss.item()
+        trainer.history["step_seconds"].append(time.perf_counter() - t0)
         log(f"step {trainer.step} loss {loss:.4f}")
+        _record(trainer, records, log)
         reason = stop.reason()
         if reason and trainer.step < trainer.cfg.total_steps:
             why = reason
             break
+    if why == "finished" and records.val_shard is not None and trainer.history["final_validation"] is None:
+        tokens = records.final_tokens or whole_shard_tokens(records.val_shard)
+        loss = validation_loss(trainer.model, records.val_shard, tokens, trainer.cfg.micro_batch, trainer.device)
+        trainer.history["final_validation"] = {"step": trainer.step, "loss": loss, "tokens": tokens,
+                                               "shard": Path(records.val_shard).name}
+        log(f"final validation loss {loss:.4f} over {tokens:,} tokens")
+    if environment is not None and trainer.device == "cuda":
+        environment["peak_memory_bytes"] = int(torch.cuda.max_memory_allocated())
+    segment.update(end_step=trainer.step, reason=why, seconds=time.perf_counter() - started)
+    trainer.history["segments"].append(segment)
     trainer.save(checkpoint)
     log(f"saved step {trainer.step}: {why}")
     return why
+
+
+def run_results(checkpoint: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The payload of a finished run's results file and the environment record of its last segment.
+
+    Everything comes from the checkpoint's history, so the file can be
+    written again after a crash without touching the card.
+    """
+    state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=False)
+    if not state.get("history"):
+        raise ValueError("the checkpoint holds no run history")
+    cfg, history, step = state["config"], state["history"], state["step"]
+    shards, losses = state["shards"], state["losses"]
+    del state
+    if step < cfg["total_steps"] or not history["segments"]:
+        raise ValueError("the run has not finished")
+    if history["final_validation"] is None:
+        raise ValueError("the run has no final validation loss")
+    saved = sorted(w["step"] for w in history["weights"])
+    promised = history.get("records")
+    if promised is None:
+        raise ValueError("the checkpoint does not say what the run promised to record")
+    if promised["weights"] and saved != promised["weight_steps"]:
+        raise ValueError(f"weights were saved at {saved}, not at the run's schedule")
+    environment = dict(history["segments"][-1]["environment"] or {})
+    if not environment:
+        raise ValueError("the run's last segment has no environment record")
+    peaks = [s["environment"]["peak_memory_bytes"] for s in history["segments"]
+             if s["environment"] and s["environment"].get("peak_memory_bytes") is not None]
+    environment["peak_memory_bytes"] = max(peaks) if peaks else environment.get("peak_memory_bytes")
+    seconds = history["step_seconds"]
+    payload = {
+        "kind": "training_run",
+        "config": cfg,
+        "steps": step,
+        "tokens": step * cfg["batch_tokens"],
+        "shards": [list(s) for s in shards],
+        "train_loss": losses,
+        "validation": history["validation"],
+        "final_validation": history["final_validation"],
+        "step_seconds": seconds,
+        "mean_step_seconds": sum(seconds) / len(seconds) if seconds else None,
+        "weights": history["weights"],
+        "checkpoint_sha256": sha256_file(Path(checkpoint)),
+        "segments": history["segments"],
+    }
+    return payload, environment
