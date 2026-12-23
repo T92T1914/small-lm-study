@@ -1,0 +1,138 @@
+"""Run one training segment: check the machine, take the lock, train, save, free the lock.
+
+A segment starts only when the machine's user has been away for the given
+number of minutes, by the system's last input time, when none of the named
+processes runs, when no other job holds the lock file and when the shards
+hold enough data for every step. It takes the lock,
+trains from the last checkpoint, and saves a checkpoint and exits when the
+last step is done, when its time is up (110 minutes at most, inside the
+lock's two hours), as soon as a step ends after the user comes back, or at
+the first check after a named process starts (checked every 30 seconds). The
+lock is freed whatever happens. The exit code is 0 when the run finished,
+3 when the segment stopped early and should be started again later, 4 when
+it did not start, and 1 when an error ended it, with the error printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from slm.machine import (  # noqa: E402
+    LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, running_processes,
+)
+from slm.model import GPTConfig  # noqa: E402
+from slm.train import StopRule, TrainConfig, Trainer, run_segment  # noqa: E402
+
+PADDED_VOCAB = 50_304  # the protocol pads 50,257 for speed, and no token id reaches the padding
+SIZES = {
+    "S1": GPTConfig(n_layer=6, n_head=6, n_embd=384, vocab_size=PADDED_VOCAB),
+    "S2": GPTConfig(n_layer=8, n_head=8, n_embd=512, vocab_size=PADDED_VOCAB),
+    "S3": GPTConfig(n_layer=10, n_head=10, n_embd=640, vocab_size=PADDED_VOCAB),
+    "S4": GPTConfig(n_layer=12, n_head=12, n_embd=768, vocab_size=PADDED_VOCAB),
+}
+FINISHED, STOPPED, NOT_STARTED = 0, 3, 4
+MAX_MINUTES = LOCK_HOURS * 60 - 10  # room inside the lock's hours for compiling and saving
+
+
+def shard_paths(items: list[Path]) -> list[Path]:
+    """The given shards, with a folder standing for its training shards in name order."""
+    out: list[Path] = []
+    for item in items:
+        out += sorted(item.glob("*_train_*.bin")) if item.is_dir() else [item]
+    return out
+
+
+def blocking_process(names: list[str]) -> str | None:
+    if not names:
+        return None
+    running = running_processes()
+    if running is None:
+        return "the process list cannot be read"
+    found = sorted({p.lower() for p in names} & running)
+    return f"{', '.join(found)} is running" if found else None
+
+
+def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
+    """Why the segment may not start, or None."""
+    if not shards:
+        return "no training shards were given"
+    if args.max_minutes > MAX_MINUTES:
+        return f"--max-minutes may not exceed {MAX_MINUTES}"
+    from slm.train import ShardLoader
+
+    have = ShardLoader(shards, cfg.micro_batch, cfg.model.block_size, cfg.seed).micro_batches()
+    need = cfg.total_steps * cfg.accumulation
+    if have < need:
+        return f"the shards hold {have} micro batches and the run needs {need}"
+    if args.lock_file:
+        blocker = lock_blocker(args.lock_file, args.job_name, args.defer_to)
+        if blocker:
+            return blocker
+    if args.idle_minutes > 0:
+        if in_console_session() is not True:
+            return "this process does not run in the console session, so the last input time would mislead"
+        idle = idle_seconds()
+        if idle is None:
+            return "the last input time cannot be read here"
+        if idle < args.idle_minutes * 60:
+            return f"the machine's user was active {idle / 60:.1f} minutes ago"
+    return blocking_process(args.block_process)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--size", choices=sorted(SIZES), required=True)
+    ap.add_argument("--steps", type=int, required=True)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--shards", type=Path, nargs="+", required=True,
+                    help="training shards, or a folder of them, which the seed puts in order")
+    ap.add_argument("--checkpoint", type=Path, required=True)
+    ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--lock-file", type=Path)
+    ap.add_argument("--job-name", default="small-lm-study")
+    ap.add_argument("--defer-to", action="append", default=[], help="a job whose waiting line goes first")
+    ap.add_argument("--idle-minutes", type=float, default=20.0)
+    ap.add_argument("--block-process", action="append", default=[], help="an image name that keeps the run from starting")
+    ap.add_argument("--max-minutes", type=float, default=float(MAX_MINUTES))
+    ap.add_argument("--log-file", type=Path, help="append every line here as well, for runs with no console")
+    args = ap.parse_args(argv)
+
+    def log(line: str) -> None:
+        stamped = f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}"
+        if sys.stdout is not None:
+            print(stamped, flush=True)
+        if args.log_file:
+            with open(args.log_file, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(stamped + "\n")
+
+    cfg = TrainConfig(model=SIZES[args.size], total_steps=args.steps, seed=args.seed, compile=args.compile)
+    shards = shard_paths(list(args.shards))
+    why_not = preflight(args, cfg, shards)
+    if why_not:
+        log(f"not started: {why_not}")
+        return NOT_STARTED
+    # The stop rule starts its clock and its input watch before anything slow happens.
+    stop = StopRule(max_seconds=args.max_minutes * 60, idle=idle_seconds if args.idle_minutes > 0 else None,
+                    blocked=lambda: blocking_process(args.block_process))
+    if args.lock_file:
+        append_lock(args.lock_file, "busy", args.job_name, f"training segment {args.size} to step {args.steps}")
+    try:
+        trainer = Trainer(cfg, shards)
+        why = run_segment(trainer, args.checkpoint, stop, log=log)
+    except BaseException as exc:
+        log(f"error: {exc!r}")
+        raise
+    finally:
+        if args.lock_file:
+            append_lock(args.lock_file, "free", args.job_name, "training segment done")
+    return FINISHED if why == "finished" else STOPPED
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    sys.exit(main())

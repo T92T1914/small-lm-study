@@ -1,0 +1,133 @@
+"""Checks that keep a long run from getting in the way of the machine's other users.
+
+The machine keeps a shared lock file, one line per event, each of the form
+`<state> <job> <YYYY-MM-DD> <HH:MM> [zone] [note]` with state busy, free or
+waiting. A job may run heavy work only when no other job's latest busy or
+free line says busy within the last two hours. A job named in `defer_to`
+that wrote a waiting line not yet followed by its own busy or free line is
+waiting first, and the run defers to it. Lines are only ever appended.
+
+Idle time comes from the system's last input time and nothing else. On
+Windows that is GetLastInputInfo. Elsewhere it is unavailable, and a run
+that requires idle time refuses to start.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Iterable
+
+LOCK_HOURS = 2
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+@dataclass(frozen=True)
+class LockLine:
+    state: str
+    job: str
+    when: datetime
+
+
+def parse_lock(text: str) -> list[LockLine]:
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[0] not in ("busy", "free", "waiting"):
+            continue
+        try:
+            when = datetime.strptime(f"{parts[2]} {parts[3]}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        out.append(LockLine(parts[0], parts[1], when))
+    return out
+
+
+def lock_blocker(lock: Path, me: str, defer_to: Iterable[str] = (), now: datetime | None = None) -> str | None:
+    """Why this job may not start heavy work now, or None when it may."""
+    if not lock.exists():
+        return None
+    now = now or datetime.now()
+    recent = timedelta(hours=LOCK_HOURS)
+    held: dict[str, LockLine] = {}
+    queued: dict[str, LockLine] = {}
+    for line in parse_lock(lock.read_text(encoding="utf-8", errors="replace")):
+        if line.state == "waiting":
+            queued[line.job] = line
+        else:
+            held[line.job] = line
+            queued.pop(line.job, None)
+    for job, line in held.items():
+        if job != me and line.state == "busy" and now - line.when < recent:
+            return f"{job} holds the lock since {line.when:%H:%M}"
+    for job in defer_to:
+        line = queued.get(job)
+        if line and job != me and now - line.when < recent:
+            return f"{job} has been waiting since {line.when:%H:%M}"
+    return None
+
+
+def zone_abbreviation() -> str:
+    """The local time zone as letters, such as CST, also where the system names it in words."""
+    name = time.tzname[time.localtime().tm_isdst]
+    return "".join(w[0] for w in name.split()) if " " in name else name
+
+
+def append_lock(lock: Path, state: str, me: str, note: str, now: datetime | None = None) -> None:
+    if state not in ("busy", "free", "waiting"):
+        raise ValueError(state)
+    now = now or datetime.now()
+    with open(lock, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"{state} {me} {now:%Y-%m-%d %H:%M} {zone_abbreviation()} {note}\n")
+
+
+def in_console_session() -> bool | None:
+    """Whether this process runs in the session of the machine's console, or None where that cannot be read.
+
+    The last input time belongs to the session a process runs in. A process
+    started outside the console session, as a scheduler does for a task set
+    to run whether or not the user is signed in, would see no input at all.
+    """
+    if os.name != "nt":
+        return None
+    session = ctypes.c_uint()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)):
+        return None
+    console = ctypes.windll.kernel32.WTSGetActiveConsoleSessionId() & 0xFFFFFFFF
+    if console == 0xFFFFFFFF:
+        return None
+    return session.value == console
+
+
+def idle_seconds() -> float | None:
+    """Seconds since the last keyboard or mouse input in this session, or None where unavailable."""
+    if os.name != "nt":
+        return None
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+    info = LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(info)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+        return None
+    now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+    return ((now - info.dwTime) & 0xFFFFFFFF) / 1000.0  # both ticks wrap at 2**32 ms
+
+
+def running_processes() -> set[str] | None:
+    """Lowercased image names of running processes, or None where they cannot be read."""
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                                 check=True, timeout=30, **_NO_WINDOW).stdout
+            return {line.split('","')[0].strip('"').lower() for line in out.splitlines() if line}
+        out = subprocess.run(["ps", "-A", "-o", "comm="], capture_output=True, text=True, check=True, timeout=30).stdout
+        return {Path(line.strip()).name.lower() for line in out.splitlines() if line.strip()}
+    except (OSError, subprocess.SubprocessError):
+        return None

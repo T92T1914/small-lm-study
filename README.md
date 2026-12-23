@@ -23,7 +23,7 @@ For the main run, the reference points are a validation loss of about 3.29 after
 | 1 | Environment, the model checked against OpenAI GPT-2 124M reference logits, an overfit test, an environment record in every results file, CPU tests in CI | Done. The locked environment, CPU tests in CI, the model checked against OpenAI GPT-2 124M logits ([model correctness](docs/model-correctness.md)) and the [environment record](docs/environment-record.md) exist |
 | 2 | Protocol committed before any training result, with a cap on test set scorings | Done. [`PROTOCOL.md`](PROTOCOL.md) holds the hypotheses, metrics, seeds, power calculation and caps, and a guard logs every test set scoring |
 | 3 | FineWeb and FineWeb-Edu as GPT-2 tokens, evaluation set hashes, the 13 gram scan, a data card for each dataset | Done. The token shards download without an account at pinned commits, each file is checked against the SHA-256 the Hub records and the hashes are committed, and each source has a data card ([FineWeb](docs/data/fineweb.md), [FineWeb-Edu](docs/data/fineweb-edu.md), [evaluation sets](docs/data/eval-sets.md)). The 13 gram scan is tested on planted overlaps, and its run over the training data belongs to step 7 |
-| 4 | Performance model with committed throughput predictions, and a training runner that stops at a checkpoint and resumes | In progress. The FLOPs count and the [throughput predictions](docs/performance-model.md) are committed, written before any timing |
+| 4 | Performance model with committed throughput predictions, and a training runner that stops at a checkpoint and resumes | In progress. The FLOPs count and the [throughput predictions](docs/performance-model.md) are committed, written before any timing, and the [segment runner](docs/segment-runner.md) resumes a stopped run to the same losses in a test. The measured run is next |
 | 5 | Scaling sweep and seed replicas | Not started |
 | 6 | Main run of 10 billion tokens and the FineWeb-Edu arm | Not started |
 | 7 | Evaluation against the three public baselines and the contamination report | Not started |
@@ -56,7 +56,7 @@ Each command checks every file against the SHA-256 the Hugging Face Hub records 
 
 ## Hardware
 
-Training and evaluation will run on one NVIDIA GeForce RTX 4090 with 24 GB of memory under Windows 11, and every results file will record whether a run used native Windows or WSL2. The machine is shared, so long runs will execute in segments. The planned runner saves the full optimizer, random number generator and data position state at each checkpoint, and the next segment resumes from it.
+Training and evaluation will run on one NVIDIA GeForce RTX 4090 with 24 GB of memory under Windows 11, and every results file will record whether a run used native Windows or WSL2. The machine is shared, so long runs will execute in segments. The [segment runner](docs/segment-runner.md) saves the full optimizer, random number generator and data position state at each checkpoint, and the next segment resumes from it.
 
 ## License
 
