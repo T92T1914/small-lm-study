@@ -213,6 +213,30 @@ class Trainer:
         self.step, self.losses = state["step"], list(state["losses"])
 
 
+@torch.no_grad()
+@torch.no_grad()
+def validation_loss(model: GPT, path: Path, tokens: int, batch: int, device: str) -> float:
+    """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order, with no gradients kept."""
+    context = model.config.block_size
+    data = load_tokens(Path(path))
+    sequences = tokens // context
+    if sequences * context + 1 > data.size:
+        raise ValueError(f"{Path(path).name} holds fewer than {tokens} tokens")
+    was_training = model.training
+    model.eval()
+    total, count = 0.0, 0
+    for first in range(0, sequences, batch):
+        n = min(batch, sequences - first)
+        chunk = torch.from_numpy(data[first * context:(first + n) * context + 1].astype(np.int64)).to(device)
+        x, y = chunk[:-1].view(n, context), chunk[1:].view(n, context)
+        with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
+            _, loss = model(x, y)
+        total += loss.item() * n * context
+        count += n * context
+    model.train(was_training)
+    return total / count
+
+
 @dataclass
 class StopRule:
     """When a segment must end: out of time, input from the machine's user, or a blocking process."""
@@ -243,6 +267,28 @@ class StopRule:
             if found:
                 return found
         return None
+
+
+def finished_step(checkpoint: Path, cfg: TrainConfig, shards: list[Path]) -> int | None:
+    """The step a checkpoint holds when it is the last one of this configuration over these shards, or None.
+
+    The file is memory mapped, so only its small entries are read, and the
+    shards are compared by name and the token count in their headers, as
+    Trainer.load compares them. A finished run's later starts cost a few
+    milliseconds of disk.
+    """
+    from slm.data.shards import read_header
+
+    if not Path(checkpoint).exists():
+        return None
+    state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=False)
+    step, config, written = state.get("step", 0), state.get("config"), state.get("shards")
+    del state  # releases the memory map, so a later save can replace the file on Windows
+    if config != asdict(cfg) or step < cfg.total_steps:
+        return None
+    if written is None or [tuple(x) for x in written] != [(Path(p).name, read_header(Path(p))) for p in shards]:
+        return None
+    return int(step)
 
 
 def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callable[[str], None] = print) -> str:
