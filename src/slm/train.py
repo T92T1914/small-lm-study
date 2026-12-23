@@ -245,6 +245,28 @@ class StopRule:
         return None
 
 
+def finished_step(checkpoint: Path, cfg: TrainConfig, shards: list[Path]) -> int | None:
+    """The step a checkpoint holds when it is the last one of this configuration over these shards, or None.
+
+    The file is memory mapped, so only its small entries are read, and the
+    shards are compared by name and the token count in their headers, as
+    Trainer.load compares them. A finished run's later starts cost a few
+    milliseconds of disk.
+    """
+    from slm.data.shards import read_header
+
+    if not Path(checkpoint).exists():
+        return None
+    state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=False)
+    step, config, written = state.get("step", 0), state.get("config"), state.get("shards")
+    del state  # releases the memory map, so a later save can replace the file on Windows
+    if config != asdict(cfg) or step < cfg.total_steps:
+        return None
+    if written is None or [tuple(x) for x in written] != [(Path(p).name, read_header(Path(p))) for p in shards]:
+        return None
+    return int(step)
+
+
 def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callable[[str], None] = print) -> str:
     """Train until the last step or a stop, then save. Returns why the segment ended."""
     if Path(checkpoint).exists():
