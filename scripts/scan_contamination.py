@@ -128,16 +128,22 @@ def main(argv: list[str] | None = None) -> int:
     if (RESULTS_DIR / f"{name}.json").exists():
         raise SystemExit(f"results/{name}.json exists and is never overwritten")
 
+    # The record is taken as the run starts. The scan runs on the CPU, and the
+    # record's attention probe is this process's only GPU work, so the probe
+    # runs first and the peak memory recorded is the probe's own.
+    environment = environment_record(attention=detect_attention_backend())
     items = load_eval_items(args.data_dir / "eval-sets")
     fingerprint = index_sha256(items)
     eval_names = [n for n in items if n != FINE_TUNING]
     index = OverlapIndex()
     for n in eval_names:
         index.add_set(n, items[n])
-    shards = {c: sorted((args.data_dir / CORPORA[c]).glob("*_train_*.bin")) for c in args.corpora}
-    expected = {c: shard_hashes(c) for c in args.corpora}
+    # The shards are the training files the hash record names, in order, and nothing else on disk.
+    recorded = {c: shard_hashes(c) for c in args.corpora}
+    shards = {c: [args.data_dir / CORPORA[c] / n for n in sorted(recorded[c]) if "_train_" in n] for c in args.corpora}
+    expected = {c: [recorded[c][p.name] for p in shards[c]] for c in args.corpora}
     for c, paths in shards.items():
-        missing = sorted(set(k for k in expected[c] if "_train_" in k) - {p.name for p in paths})
+        missing = [p.name for p in paths if not p.exists()]
         if missing or not paths:
             raise SystemExit(f"{c} lacks {len(missing)} training shards, first {missing[:1]}")
     todo = [(c, i) for c in args.corpora for i in pending_shards(work, c, shards[c], revision, fingerprint)]
@@ -159,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
                 while queue or running:
                     while queue and len(running) < args.workers and time.monotonic() - started < args.budget_minutes * 60:
                         c, i = queue.pop(0)
-                        fut = pool.submit(scan_shard, [str(p) for p in shards[c]], i, expected[c][shards[c][i].name])
+                        fut = pool.submit(scan_shard, [str(p) for p in shards[c]], i, expected[c])
                         running[fut] = c
                     if not running:
                         break
@@ -181,9 +187,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{len(left)} shards left after the budget, run again to go on")
             return 3
 
-    # The scan runs on the CPU. The record's attention probe is this process's only
-    # GPU work, so it runs first and the peak memory recorded is the probe's own.
-    environment = environment_record(attention=detect_attention_backend())
     corpora = {}
     for c in args.corpora:
         parts = [json.loads(part_path(work, c, p.name).read_text(encoding="utf-8")) for p in shards[c]]
@@ -203,7 +206,8 @@ def main(argv: list[str] | None = None) -> int:
         "eval_sets": eval_names,
         "corpora": corpora,
         "limits": "String matching after lowercasing and deleting punctuation misses paraphrased items. "
-                  "Items shorter than 13 words cannot overlap and are counted under items_shorter_than_n.",
+                  "Items shorter than 13 words cannot overlap and are counted under items_shorter_than_n. "
+                  "The synthetic arithmetic sets do not exist yet and are scanned when they are generated.",
     }
     path = write_results(name, payload, environment=environment, results_dir=RESULTS_DIR)
     for c, r in corpora.items():

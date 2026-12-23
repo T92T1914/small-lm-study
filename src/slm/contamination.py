@@ -181,19 +181,46 @@ def _join(*fields: Any) -> str:
     return "\n".join(parts)
 
 
+def _answer_first(lead: str, choices: list[str], answer: int | None) -> str:
+    """The lead followed by its correct choice on the same line, then the other choices.
+
+    A page that copies an item usually writes the question and its answer
+    together, so the grams that run from one into the other are kept.
+    """
+    if answer is None or not 0 <= answer < len(choices):
+        return _join(lead, choices)
+    rest = [c for k, c in enumerate(choices) if k != answer]
+    return _join(f"{lead} {choices[answer]}", rest)
+
+
+def _index(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _arc(r: dict[str, Any]) -> str:
+    labels = list(r["choices"]["label"])
+    answer = labels.index(r["answerKey"]) if r["answerKey"] in labels else None
+    return _answer_first(r["question"], list(r["choices"]["text"]), answer)
+
+
 # The text of one evaluation item: every field a scorer shows the model or
-# scores, joined by line breaks. The answer choices count, since a page that
-# holds a question with its choices is the contamination that matters.
+# scores, joined by line breaks, with the correct choice right after the
+# question. WinoGrande's blank is filled with each option in turn, since the
+# scorer reads the sentence that way and a deleted underscore would join the
+# words on either side of it into grams no page holds.
 ITEM_TEXT: dict[str, Callable[[dict[str, Any]], str]] = {
-    "hellaswag": lambda r: _join(r["ctx"], r["endings"]),
+    "hellaswag": lambda r: _answer_first(r["ctx"], list(r["endings"]), _index(r["label"])),
     "lambada_openai": lambda r: r["text"],
-    "piqa": lambda r: _join(r["goal"], r["sol1"], r["sol2"]),
-    "arc_easy": lambda r: _join(r["question"], r["choices"]["text"]),
-    "arc_challenge": lambda r: _join(r["question"], r["choices"]["text"]),
-    "sciq": lambda r: _join(r["support"], r["question"], r["distractor1"], r["distractor2"],
-                            r["distractor3"], r["correct_answer"]),
-    "mmlu": lambda r: _join(r["question"], r["choices"]),
-    "winogrande": lambda r: _join(r["sentence"], r["option1"], r["option2"]),
+    "piqa": lambda r: _answer_first(r["goal"], [r["sol1"], r["sol2"]], _index(r["label"])),
+    "arc_easy": _arc,
+    "arc_challenge": _arc,
+    "sciq": lambda r: _join(r["support"], _answer_first(
+        r["question"], [r["correct_answer"], r["distractor1"], r["distractor2"], r["distractor3"]], 0)),
+    "mmlu": lambda r: _answer_first(r["question"], list(r["choices"]), _index(r["answer"])),
+    "winogrande": lambda r: _join(r["sentence"].replace("_", r["option1"]), r["sentence"].replace("_", r["option2"])),
     "gsm8k_test": lambda r: _join(r["question"], r["answer"]),
     "gsm8k_train": lambda r: _join(r["question"], r["answer"]),
 }
@@ -238,12 +265,18 @@ def init_worker(grams: list[str], vocabulary: list[str]) -> None:
     _GRAMS, _VOCABULARY = set(grams), set(vocabulary)
 
 
-def scan_shard(paths: list[str], i: int, expected_sha256: str) -> dict[str, Any]:
-    """Scan the documents that shard i owns and return its part record."""
+def scan_shard(paths: list[str], i: int, expected_sha256: list[str]) -> dict[str, Any]:
+    """Scan the documents that shard i owns and return its part record.
+
+    The last document can run into shard i+1, so that shard is checked
+    against its recorded hash here as well.
+    """
     path = Path(paths[i])
     digest = sha256_file(path)
-    if digest != expected_sha256:
+    if digest != expected_sha256[i]:
         raise RuntimeError(f"{path.name} does not match its recorded hash")
+    if i + 1 < len(paths) and sha256_file(Path(paths[i + 1])) != expected_sha256[i + 1]:
+        raise RuntimeError(f"{Path(paths[i + 1]).name} does not match its recorded hash")
     counter = {"documents": 0}
 
     def counted():

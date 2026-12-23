@@ -92,33 +92,54 @@ def test_every_pinned_set_has_an_item_text():
 
 
 ROWS = {
-    "hellaswag": {"ctx": "A man sits on a roof. he", "endings": ["is ripping tiles off.", "starts pulling up roofing."]},
+    "hellaswag": {"ctx": "A man sits on a roof. he", "endings": ["is ripping tiles off.", "starts pulling up roofing."],
+                  "label": "1"},
     "lambada_openai": {"text": "a passage that ends in a word"},
-    "piqa": {"goal": "How do I dry a towel?", "sol1": "Hang it.", "sol2": "Freeze it."},
-    "arc_easy": {"question": "Which is a gas?", "choices": {"text": ["Air", "Rock"], "label": ["A", "B"]}},
-    "arc_challenge": {"question": "Which is a gas?", "choices": {"text": ["Air", "Rock"], "label": ["A", "B"]}},
+    "piqa": {"goal": "How do I dry a towel?", "sol1": "Freeze it.", "sol2": "Hang it.", "label": 1},
+    "arc_easy": {"question": "Which is a gas?", "choices": {"text": ["Rock", "Air"], "label": ["A", "B"]}, "answerKey": "B"},
+    "arc_challenge": {"question": "Which is a gas?", "choices": {"text": ["Rock", "Air"], "label": ["1", "2"]},
+                      "answerKey": "2"},
     "sciq": {"support": "Gases expand.", "question": "What expands?", "distractor1": "rock",
              "distractor2": "ice", "distractor3": "wood", "correct_answer": "gas"},
-    "mmlu": {"question": "2 + 2 =", "choices": ["3", "4"], "answer": 1},
+    "mmlu": {"question": "Two and two make", "choices": ["three", "four"], "answer": 1},
     "winogrande": {"sentence": "Sarah beat Maria so _ won.", "option1": "Sarah", "option2": "Maria"},
     "gsm8k_test": {"question": "How many?", "answer": "Two.\n#### 2"},
     "gsm8k_train": {"question": "How many?", "answer": "Three.\n#### 3"},
 }
 
 
+# The first line of each item's text: the question with its correct answer right after it.
+FIRST_LINE = {
+    "hellaswag": "A man sits on a roof. he starts pulling up roofing.",
+    "lambada_openai": "a passage that ends in a word",
+    "piqa": "How do I dry a towel? Hang it.",
+    "arc_easy": "Which is a gas? Air",
+    "arc_challenge": "Which is a gas? Air",
+    "sciq": "Gases expand.",
+    "mmlu": "Two and two make four",
+    "winogrande": "Sarah beat Maria so Sarah won.",
+    "gsm8k_test": "How many?",
+    "gsm8k_train": "How many?",
+}
+
+
 @pytest.mark.parametrize("name", sorted(ROWS))
-def test_item_text_holds_every_field_shown_or_scored(name):
+def test_item_text_puts_the_answer_after_the_question_and_keeps_every_choice(name):
     row = ROWS[name]
     text = ITEM_TEXT[name](row)
-    expected = []
+    assert text.split("\n")[0] == FIRST_LINE[name]
+    pieces = []
     for key, value in row.items():
-        if key in ("label", "answer") and name not in ("gsm8k_test", "gsm8k_train"):
+        if key in ("label", "answer", "answerKey") and not name.startswith("gsm8k"):
             continue
         if isinstance(value, dict):
             value = value["text"]
-        expected += value if isinstance(value, list) else [value]
-    for piece in expected:
+        pieces += value if isinstance(value, list) else [value]
+    if name == "winogrande":
+        pieces = ["Sarah beat Maria so Sarah won.", "Sarah beat Maria so Maria won."]
+    for piece in pieces:
         assert str(piece) in text
+    assert ITEM_TEXT["sciq"](ROWS["sciq"]).split("\n")[1] == "What expands? gas"
 
 
 def _load_script(monkeypatch):
@@ -204,11 +225,16 @@ def test_the_script_finds_a_planted_item_and_resumes_from_part_files(tmp_path, m
     assert doc["corpora"]["gsm8k_train"]["sets"]["lambada_openai"]["overlapping_items"] == [1]
     assert doc["corpora"]["fineweb"]["documents"] == 3
 
-    # A second run at the same revision reuses every part file and refuses to overwrite the results.
+    # A second run refuses to overwrite the results. Part files count only at their own revision and index.
     with pytest.raises(SystemExit, match="never overwritten"):
         mod.main(["--data-dir", str(data)])
-    parts = sorted((data / "contamination-work").rglob("*.json"))
-    assert len(parts) == 3
+    work = data / "contamination-work"
+    paths = sorted((data / "fineweb").glob("*.bin"))
+    items = mod.load_eval_items(data / "eval-sets")
+    fingerprint = mod.index_sha256(items)
+    assert mod.pending_shards(work, "fineweb", paths, "a" * 40, fingerprint) == []
+    assert mod.pending_shards(work, "fineweb", paths, "b" * 40, fingerprint) == [0, 1]
+    assert mod.pending_shards(work, "fineweb", paths, "a" * 40, "0" * 64) == [0, 1]
 
 
 def test_a_changed_eval_file_is_refused(tmp_path, monkeypatch):
@@ -225,3 +251,17 @@ def test_a_changed_eval_file_is_refused(tmp_path, monkeypatch):
         encoding="utf-8")
     with pytest.raises(SystemExit, match="does not match the hash"):
         mod.load_eval_items(tmp_path / "eval-sets", record)
+
+
+def test_a_shard_is_scanned_only_when_it_and_the_next_one_match_their_hashes(tmp_path, monkeypatch):
+    from slm import contamination
+    from slm.contamination import scan_shard, sha256_file
+
+    paths = _shards(tmp_path, [[EOT, 1, 2], [3, EOT, 4]])
+    good = [sha256_file(p) for p in paths]
+    monkeypatch.setattr(contamination, "_GRAMS", set())  # as init_worker sets it, without lowering this process's priority
+    monkeypatch.setattr(contamination, "_VOCABULARY", set())
+    assert scan_shard([str(p) for p in paths], 0, good)["documents"] == 1
+    with pytest.raises(RuntimeError, match="x_train_000001.bin does not match"):
+        scan_shard([str(p) for p in paths], 0, [good[0], "0" * 64])
+    assert scan_shard([str(p) for p in paths], 1, [good[0], good[1]])["documents"] == 1
