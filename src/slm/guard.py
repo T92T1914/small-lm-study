@@ -8,16 +8,38 @@ that crashes still counts, and a refused scoring writes nothing.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from slm.envrecord import git_revision
 from slm.protocol import REPO_ROOT, current_protocol_sha256, machine_block, protocol_sha256_at
 
 LEDGER = REPO_ROOT / "ledger" / "test-scorings.jsonl"
 PURPOSES = ("final", "rerun", "monitoring")
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+def git_revision(root: Path = REPO_ROOT) -> tuple[str, bool]:
+    """Commit hash, and whether tracked files other than the ledger differ from it.
+
+    The ledger itself changes with every scoring, so it is left out of the
+    check. It is committed with the results it records.
+    """
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
+                              check=True, timeout=30, **_NO_WINDOW).stdout.strip()
+
+    try:
+        revision = git("rev-parse", "HEAD")
+        changes = git("status", "--porcelain", "--untracked-files=no", "--", ".",
+                      ":(exclude)ledger/test-scorings.jsonl")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ScoringRefused("git revision unavailable") from exc
+    return revision, bool(changes)
 
 
 class ScoringRefused(RuntimeError):
@@ -71,6 +93,9 @@ def cap_violations(entries: list[dict[str, Any]], block: dict[str, Any]) -> list
             if (e["task"], e["shots"], e.get("run")) != allowed:
                 problems.append(f"entry {n}: monitoring is allowed only for task, shots and run {allowed}")
                 continue
+            if not e["model"].startswith(f"{caps['monitoring_run']}@"):
+                problems.append(f"entry {n}: a monitoring scoring must name a {caps['monitoring_run']}@<step> checkpoint")
+                continue
             monitoring += 1
             if monitoring > caps["monitoring_total"]:
                 problems.append(f"entry {n}: more than {caps['monitoring_total']} monitoring scorings")
@@ -79,7 +104,7 @@ def cap_violations(entries: list[dict[str, Any]], block: dict[str, Any]) -> list
 
 def authorize_test_scoring(
     *, model: str, task: str, shots: int, purpose: str, run: str | None = None,
-    reason: str | None = None, ledger: Path = LEDGER,
+    reason: str | None = None,
 ) -> dict[str, Any]:
     """Record a test set scoring in the ledger, or raise ScoringRefused.
 
@@ -94,6 +119,7 @@ def authorize_test_scoring(
     if protocol_sha256_at(revision) != current_protocol_sha256():
         raise ScoringRefused("PROTOCOL.md differs from the one committed at the current revision")
     block = machine_block()
+    ledger = LEDGER
     entry = {
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": model, "task": task, "shots": shots, "purpose": purpose,
