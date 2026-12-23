@@ -13,6 +13,15 @@ step of this configuration, the script exits at once with 0 and checks
 nothing else and touches no lock. The exit code is 0 when the run finished,
 3 when the segment stopped early and should be started again later, 4 when
 it did not start, and 1 when an error ended it, with the error printed.
+
+With `--val-shard` the run logs the validation loss over the shard's first
+10,485,760 tokens every 250 steps, from step 0, and at its last step the loss
+over the whole shard. With `--weights-dir` it saves bfloat16 weights at every
+step of the protocol's induction schedule that the run reaches, and at its
+last step. Each segment takes an environment record when it starts. When the
+run finishes, the script writes `results/<name>.json` from the checkpoint's
+history. A later start that finds the run finished and the results file
+missing writes it from the checkpoint without touching the card.
 """
 
 from __future__ import annotations
@@ -24,11 +33,13 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from slm.envrecord import RESULTS_DIR, environment_record, write_results  # noqa: E402
 from slm.machine import (  # noqa: E402
     LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, running_processes,
 )
 from slm.model import GPTConfig  # noqa: E402
-from slm.train import StopRule, TrainConfig, Trainer, finished_step, run_segment  # noqa: E402
+from slm.protocol import induction_checkpoint_steps  # noqa: E402
+from slm.train import RunRecords, StopRule, TrainConfig, Trainer, finished_step, run_results, run_segment  # noqa: E402
 
 PADDED_VOCAB = 50_304  # the protocol pads 50,257 for speed, and no token id reaches the padding
 SIZES = {
@@ -86,6 +97,23 @@ def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
     return blocking_process(args.block_process)
 
 
+def weight_steps(total_steps: int) -> frozenset[int]:
+    """The protocol's induction schedule up to the run's last step, and the last step itself."""
+    return frozenset(s for s in induction_checkpoint_steps() if s <= total_steps) | {total_steps}
+
+
+def write_run_results(checkpoint: Path, name: str, log) -> None:
+    if (RESULTS_DIR / f"{name}.json").exists():
+        return
+    try:
+        payload, environment = run_results(checkpoint)
+    except ValueError as exc:
+        log(f"no results file: {exc}")
+        return
+    path = write_results(name, payload, environment=environment, results_dir=RESULTS_DIR)
+    log(f"results written to {path}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--size", choices=sorted(SIZES), required=True)
@@ -102,7 +130,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--block-process", action="append", default=[], help="an image name that keeps the run from starting")
     ap.add_argument("--max-minutes", type=float, default=float(MAX_MINUTES))
     ap.add_argument("--log-file", type=Path, help="append every line here as well, for runs with no console")
+    ap.add_argument("--val-shard", type=Path, help="the validation shard, for the loss every 250 steps and at the end")
+    ap.add_argument("--weights-dir", type=Path, help="where the bfloat16 weights of the induction schedule go")
+    ap.add_argument("--results-name", help="name of the results file, by default train-<size>-seed<seed>-steps<steps>")
     args = ap.parse_args(argv)
+    results_name = args.results_name or f"train-{args.size}-seed{args.seed}-steps{args.steps}"
 
     def log(line: str) -> None:
         stamped = f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}"
@@ -121,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         raise
     if done is not None:
         log(f"already finished at step {done}, nothing to do")
+        write_run_results(args.checkpoint, results_name, log)
         return FINISHED
     why_not = preflight(args, cfg, shards)
     if why_not:
@@ -132,15 +165,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.lock_file:
         append_lock(args.lock_file, "busy", args.job_name, f"training segment {args.size} to step {args.steps}")
     try:
+        environment = environment_record()
+        records = RunRecords(val_shard=args.val_shard, weights_dir=args.weights_dir,
+                             weight_steps=weight_steps(args.steps) if args.weights_dir else frozenset())
         trainer = Trainer(cfg, shards)
-        why = run_segment(trainer, args.checkpoint, stop, log=log)
+        why = run_segment(trainer, args.checkpoint, stop, log=log, records=records, environment=environment)
     except BaseException as exc:
         log(f"error: {exc!r}")
         raise
     finally:
         if args.lock_file:
             append_lock(args.lock_file, "free", args.job_name, "training segment done")
-    return FINISHED if why == "finished" else STOPPED
+    if why != "finished":
+        return STOPPED
+    write_run_results(args.checkpoint, results_name, log)
+    return FINISHED
 
 
 if __name__ == "__main__":
