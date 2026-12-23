@@ -265,3 +265,17 @@ def test_a_shard_is_scanned_only_when_it_and_the_next_one_match_their_hashes(tmp
     with pytest.raises(RuntimeError, match="x_train_000001.bin does not match"):
         scan_shard([str(p) for p in paths], 0, [good[0], "0" * 64])
     assert scan_shard([str(p) for p in paths], 1, [good[0], good[1]])["documents"] == 1
+
+
+def test_a_busy_lock_refuses_the_scan_before_any_work(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    mod = _load_script(monkeypatch)
+    monkeypatch.setattr(mod, "git_revision", lambda: ("a" * 40, False))
+    monkeypatch.setattr(mod, "RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setattr(mod, "load_eval_items", lambda *a: pytest.fail("loaded the eval sets while the lock was busy"))
+    monkeypatch.setattr(mod, "environment_record", lambda **k: pytest.fail("probed the card while the lock was busy"))
+    lock = tmp_path / "heavy.lock"
+    lock.write_text(f"busy other {datetime.now():%Y-%m-%d %H:%M} CST a timing run\n", encoding="utf-8")
+    assert mod.main(["--data-dir", str(tmp_path), "--lock-file", str(lock)]) == 4
+    assert lock.read_text(encoding="utf-8").count("\n") == 1

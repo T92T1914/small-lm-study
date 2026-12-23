@@ -128,10 +128,12 @@ def main(argv: list[str] | None = None) -> int:
     if (RESULTS_DIR / f"{name}.json").exists():
         raise SystemExit(f"results/{name}.json exists and is never overwritten")
 
-    # The record is taken as the run starts. The scan runs on the CPU, and the
-    # record's attention probe is this process's only GPU work, so the probe
-    # runs first and the peak memory recorded is the probe's own.
-    environment = environment_record(attention=detect_attention_backend())
+    # A busy machine is refused before any work, so a waiting scan costs the
+    # machine nothing. The check runs again just before the lock is taken.
+    blocker = lock_blocker(args.lock_file, args.job_name, args.defer_to) if args.lock_file else None
+    if blocker:
+        print(f"not started: {blocker}")
+        return 4
     items = load_eval_items(args.data_dir / "eval-sets")
     fingerprint = index_sha256(items)
     eval_names = [n for n in items if n != FINE_TUNING]
@@ -157,6 +159,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.lock_file:
             append_lock(args.lock_file, "busy", args.job_name,
                         f"13 gram contamination scan, CPU, {args.workers} processes below normal priority")
+        # The record is taken as the round starts, under the lock. The scan runs on
+        # the CPU, and the record's attention probe is this process's only GPU work,
+        # so the peak memory recorded is the probe's own.
+        environment = environment_record(attention=detect_attention_backend())
         started = time.monotonic()
         try:
             grams, vocabulary = sorted(index.grams), sorted(index.vocabulary)
@@ -187,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{len(left)} shards left after the budget, run again to go on")
             return 3
 
+    if not todo:  # every shard was scanned in earlier rounds at this revision
+        environment = environment_record(attention=detect_attention_backend())
     corpora = {}
     for c in args.corpora:
         parts = [json.loads(part_path(work, c, p.name).read_text(encoding="utf-8")) for p in shards[c]]
