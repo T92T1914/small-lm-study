@@ -22,8 +22,11 @@ def non_bias_parameters(cfg: GPTConfig) -> int:
     """N: every parameter of the model except the biases of linear layers."""
     d, L = cfg.n_embd, cfg.n_layer
     embeddings = cfg.vocab_size * d + cfg.block_size * d
-    per_layer_weights = d * 3 * d + d * d + d * 4 * d + 4 * d * d  # attention in and out, MLP in and out
-    per_layer_norms = 2 * 2 * d
+    per_layer_weights = d * 3 * d + d * d  # attention in and out
+    per_layer_norms = 2 * d
+    if cfg.mlp:
+        per_layer_weights += d * 4 * d + 4 * d * d  # MLP in and out
+        per_layer_norms += 2 * d
     final_norm = 2 * d
     return embeddings + L * (per_layer_weights + per_layer_norms) + final_norm
 

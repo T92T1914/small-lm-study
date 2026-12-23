@@ -71,12 +71,16 @@ class Prediction:
 
 def parameters(cfg: GPTConfig) -> int:
     """All parameters at the stated vocabulary, biases included, as the sweep table counts them."""
+    if not cfg.mlp:
+        raise ValueError("the performance model covers models with an MLP only")
     d, L = cfg.n_embd, cfg.n_layer
     per_layer = 12 * d * d + 13 * d  # four weight matrices, their biases, two LayerNorms
     return cfg.vocab_size * d + cfg.block_size * d + L * per_layer + 2 * d
 
 
 def predict(name: str, cfg: GPTConfig) -> Prediction:
+    if not cfg.mlp:
+        raise ValueError("the performance model covers models with an MLP only")
     d, L, T = cfg.n_embd, cfg.n_layer, cfg.block_size
     us = 1e6
     layer_flops = 6 * 12 * d * d * L

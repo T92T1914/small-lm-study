@@ -211,7 +211,7 @@ class Trainer:
 
     def load(self, path: Path) -> None:
         state = torch.load(path, map_location="cpu", weights_only=False)  # the optimizer and model copy to their device, the RNG states stay on the CPU
-        if state["config"] != asdict(self.cfg):
+        if stored_config(state["config"]) != asdict(self.cfg):
             raise ValueError("checkpoint was written under a different configuration")
         if [tuple(x) for x in state["shards"]] != self.loader.identity():
             raise ValueError("checkpoint was written over different shards")
@@ -285,6 +285,17 @@ class StopRule:
         return None
 
 
+def stored_config(config: dict[str, Any]) -> dict[str, Any]:
+    """A checkpoint's configuration with fields added after it was written set to their old meaning.
+
+    GPTConfig gained `mlp` on 2026-12-23, and every model before it had an MLP.
+    """
+    model = config.get("model")
+    if isinstance(model, dict) and "mlp" not in model:
+        config = {**config, "model": {**model, "mlp": True}}
+    return config
+
+
 def finished_step(checkpoint: Path, cfg: TrainConfig, shards: list[Path]) -> int | None:
     """The step a checkpoint holds when it is the last one of this configuration over these shards, or None.
 
@@ -300,7 +311,7 @@ def finished_step(checkpoint: Path, cfg: TrainConfig, shards: list[Path]) -> int
     state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=False)
     step, config, written = state.get("step", 0), state.get("config"), state.get("shards")
     del state  # releases the memory map, so a later save can replace the file on Windows
-    if config != asdict(cfg) or step < cfg.total_steps:
+    if config is None or stored_config(config) != asdict(cfg) or step < cfg.total_steps:
         return None
     if written is None or [tuple(x) for x in written] != [(Path(p).name, read_header(Path(p))) for p in shards]:
         return None

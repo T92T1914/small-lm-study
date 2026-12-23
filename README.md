@@ -28,7 +28,7 @@ For the main run, the reference points are a validation loss of about 3.29 after
 | 6 | Main run of 10 billion tokens and the FineWeb-Edu arm | Not started |
 | 7 | Evaluation against the three public baselines and the contamination report | In progress. The paired statistics are in `src/slm/stats.py` with hand checked tests. The contamination scan flags SciQ for the FineWeb-Edu arm, with 90 of its 1,000 test items sharing a 13 gram with the training text, most of them in the support passage shown with each question, and finds no other set above 5% in either corpus ([scan](docs/data/eval-sets.md#contamination-scan)). No model has been scored yet |
 | 8 | Fine tuning | Not started |
-| 9 | Induction head study | Not started |
+| 9 | Induction head study | In progress. The induction score and the activation patching test of H5 are in `src/slm/induction.py`, checked on a model whose induction circuit is built by hand, where the induction head recovers the whole patching metric and two random heads recover none of it ([induction and patching](docs/induction-patching.md)). The two layer attention only model is defined and has not been trained |
 | 10 | Model card, figures and reproduction commands | Not started |
 
 ## Environment
