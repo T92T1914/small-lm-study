@@ -20,7 +20,7 @@ For the main run, the reference points are a validation loss of about 3.29 after
 
 | Step | Work | Status |
 | --- | --- | --- |
-| 1 | Environment, the model checked against OpenAI GPT-2 124M reference logits, an overfit test, an environment record in every results file, CPU tests in CI | Not started |
+| 1 | Environment, the model checked against OpenAI GPT-2 124M reference logits, an overfit test, an environment record in every results file, CPU tests in CI | In progress. The locked environment and CPU tests in CI exist |
 | 2 | Protocol committed before any training result, with a cap on test set scorings | Not started |
 | 3 | FineWeb and FineWeb-Edu as GPT-2 tokens, evaluation set hashes, the 13 gram scan, a data card for each dataset | Not started |
 | 4 | Performance model with committed throughput predictions, and a training runner that stops at a checkpoint and resumes | Not started |
@@ -30,6 +30,17 @@ For the main run, the reference points are a validation loss of about 3.29 after
 | 8 | Fine tuning | Not started |
 | 9 | Induction head study | Not started |
 | 10 | Model card, figures and reproduction commands | Not started |
+
+## Environment
+
+The environment is pinned in `requirements.lock`: Python 3.13, torch 2.15.0 built for CUDA 13.2, triton-windows 3.9 for `torch.compile` on Windows, and tiktoken for the GPT-2 tokenizer. On the Windows 11 machine with the RTX 4090 it installs and checks with these commands.
+
+```
+python -m pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cu132
+python -m pytest -q
+```
+
+Tests marked `gpu` are skipped on a machine without a CUDA device. Continuous integration runs the rest on Linux with the CPU build of torch.
 
 ## Hardware
 
