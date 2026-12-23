@@ -11,7 +11,14 @@ The parts that end to end throughput adds are measured once each: the
 compile and the excluded steps, one validation pass over 10,485,760 tokens
 and one checkpoint save. End to end throughput is then derived for a
 segment of 110 minutes with validation every 250 steps, the same accounting
-as docs/performance-model.md, so the two can be compared directly.
+as docs/performance-model.md, so the two can be compared directly. The
+tokens of the excluded steps count, since a real segment trains on them.
+
+A prediction misses by the gap between it and the measurement as a share
+of the measurement, as chapter 1 of PROTOCOL.md words it, and a miss over
+25% is marked. Model FLOPs utilization is reported against the ceiling of
+the newest GEMM benchmark results file, which must exist, and beside the
+rated 165.2 TFLOPS. Each size runs after the compiler's caches are reset.
 
 The script takes the machine's lock and frees it, refuses to start when the
 machine is not free, and writes results/throughput-<date>.json, stopping
@@ -21,6 +28,8 @@ before any work if that file exists.
 from __future__ import annotations
 
 import argparse
+import gc
+import json
 import statistics
 import sys
 import tempfile
@@ -47,19 +56,35 @@ VALIDATION_EVERY = 250
 MISS = 0.25
 
 
-def end_to_end(step_seconds: float, batch_tokens: int, startup: float, validation: float, checkpoint: float) -> float:
-    """Tokens per second over a segment of SEGMENT_SECONDS with these overheads, as the performance model counts them."""
+def end_to_end(step_seconds: float, batch_tokens: int, startup: float, validation: float, checkpoint: float,
+               startup_steps: int = 0) -> float:
+    """Tokens per second over a segment of SEGMENT_SECONDS with these overheads, as the performance model counts them.
+
+    `startup` is the wall time of the compile and the first `startup_steps`
+    steps, whose tokens count toward the segment.
+    """
     validation_per_step = validation / VALIDATION_EVERY
-    steps = (SEGMENT_SECONDS - startup - checkpoint) / (step_seconds + validation_per_step)
+    steps = startup_steps + (SEGMENT_SECONDS - startup - checkpoint) / (step_seconds + validation_per_step)
     return steps * batch_tokens / SEGMENT_SECONDS
 
 
 def miss(measured: float, predicted: float) -> dict[str, float | bool]:
-    ratio = measured / predicted
-    return {"measured": measured, "predicted": predicted, "ratio": ratio, "over_25_percent": abs(ratio - 1) > MISS}
+    """The prediction against the measurement, with the gap as a share of the measurement."""
+    gap = abs(predicted - measured) / measured
+    return {"measured": measured, "predicted": predicted, "ratio": measured / predicted,
+            "miss_share_of_measured": gap, "over_25_percent": gap > MISS}
 
 
-def measure_size(name: str, shards: list[Path], val_shard: Path, checkpoint_dir: Path) -> dict:
+def measured_ceiling(results_dir: Path = RESULTS_DIR) -> tuple[str, float]:
+    """The newest GEMM benchmark results file and its ceiling in TFLOPS."""
+    files = sorted(Path(results_dir).glob("gemm-*.json"))
+    if not files:
+        raise SystemExit("no results/gemm-*.json, so run scripts/gemm_bench.py first")
+    doc = json.loads(files[-1].read_text(encoding="utf-8"))
+    return files[-1].name, float(doc["ceiling_tflops"])
+
+
+def measure_size(name: str, shards: list[Path], val_shard: Path, checkpoint_dir: Path, ceiling_tflops: float) -> dict:
     stated = SWEEP[name]
     model_cfg = GPTConfig(n_layer=stated.n_layer, n_head=stated.n_head, n_embd=stated.n_embd, vocab_size=PADDED_VOCAB)
     cfg = TrainConfig(model=model_cfg, total_steps=EXCLUDED_STEPS + MAX_SAMPLES, seed=0, compile=True)
@@ -83,7 +108,9 @@ def measure_size(name: str, shards: list[Path], val_shard: Path, checkpoint_dir:
         if len(samples) >= MIN_SAMPLES and half_width(samples) <= REL_HALF_WIDTH * statistics.fmean(samples):
             break
     step = statistics.fmean(samples)
+    training_peak = torch.cuda.max_memory_allocated()
 
+    # Validation runs on the model without the compiler, as the timing records.
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     val = validation_loss(trainer.model, val_shard, VALIDATION_TOKENS, cfg.micro_batch, "cuda")
@@ -95,18 +122,20 @@ def measure_size(name: str, shards: list[Path], val_shard: Path, checkpoint_dir:
 
     predicted = predict(name, stated)
     short = cfg.batch_tokens / step
-    e2e = end_to_end(step, cfg.batch_tokens, startup, validation, checkpoint)
+    e2e = end_to_end(step, cfg.batch_tokens, startup, validation, checkpoint, EXCLUDED_STEPS)
     fpt = flops_per_token(stated)
     return {
         "steps_timed": len(samples), "converged": half_width(samples) <= REL_HALF_WIDTH * step,
         "step_seconds": step, "step_half_width": half_width(samples), "step_samples": samples,
-        "startup_seconds": startup, "validation_seconds": validation, "checkpoint_seconds": checkpoint,
+        "startup_seconds": startup, "validation_seconds": validation, "validation_compiled": False,
+        "checkpoint_seconds": checkpoint,
         "validation_loss_after_steps": val, "steps_trained": trainer.step, "last_train_loss": trainer.losses[-1],
         "flops_per_token": fpt, "six_n": six_n(stated),
         "short_window_tokens_per_second": miss(short, predicted.tokens_per_second),
         "end_to_end_tokens_per_second": miss(e2e, predicted.end_to_end_tokens_per_second),
-        "mfu_rated": short * fpt / 165.2e12, "mfu_predicted_ceiling": short * fpt / (CEILING_TFLOPS * 1e12),
-        "peak_memory_bytes": torch.cuda.max_memory_allocated(),
+        "mfu_rated": short * fpt / 165.2e12, "mfu_measured_ceiling": short * fpt / (ceiling_tflops * 1e12),
+        "mfu_predicted_ceiling": short * fpt / (CEILING_TFLOPS * 1e12),
+        "training_peak_memory_bytes": training_peak, "peak_memory_bytes": torch.cuda.max_memory_allocated(),
     }
 
 
@@ -126,10 +155,11 @@ def main(argv: list[str] | None = None) -> int:
     name = f"throughput-{date.today().isoformat()}"
     if (RESULTS_DIR / f"{name}.json").exists():
         raise SystemExit(f"results/{name}.json exists and is never overwritten")
-    shards = sorted(args.data.glob("*_train_*.bin"))[:3]  # 511 steps of the largest size need about 268M tokens
+    shards = sorted(args.data.glob("*_train_*.bin"))[:3]  # 511 steps of 524,288 tokens need about 268M tokens
     val_shard = next(iter(sorted(args.data.glob("*_val_*.bin"))), None)
     if len(shards) < 3 or val_shard is None:
         raise SystemExit(f"{args.data} needs three training shards and a validation shard")
+    gemm_file, ceiling = measured_ceiling()
     blocker = heavy_job_blocker(args.lock_file, args.job_name, args.defer_to, args.idle_minutes, args.block_process)
     if blocker:
         print(f"not started: {blocker}")
@@ -141,8 +171,11 @@ def main(argv: list[str] | None = None) -> int:
         sizes = {}
         with tempfile.TemporaryDirectory() as tmp:
             for size in args.sizes:
+                gc.collect()
+                torch._dynamo.reset()
+                torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
-                sizes[size] = measure_size(size, shards, val_shard, Path(tmp))
+                sizes[size] = measure_size(size, shards, val_shard, Path(tmp), ceiling)
                 r = sizes[size]["short_window_tokens_per_second"]
                 print(f"{size}: {r['measured']:,.0f} tokens/s against {r['predicted']:,.0f} predicted", flush=True)
                 torch.cuda.empty_cache()
@@ -151,7 +184,8 @@ def main(argv: list[str] | None = None) -> int:
             append_lock(args.lock_file, "free", args.job_name, "throughput measurement done")
     environment["peak_memory_bytes"] = max(s["peak_memory_bytes"] for s in sizes.values())
     payload = {"kind": "throughput_measurement", "micro_batch": 16, "batch_tokens": 524_288,
-               "excluded_steps": EXCLUDED_STEPS, "segment_seconds": SEGMENT_SECONDS, "sizes": sizes}
+               "excluded_steps": EXCLUDED_STEPS, "segment_seconds": SEGMENT_SECONDS,
+               "gemm_results": gemm_file, "ceiling_tflops": ceiling, "miss_threshold": MISS, "sizes": sizes}
     path = write_results(name, payload, environment=environment)
     print(f"written to {path}")
     return 0

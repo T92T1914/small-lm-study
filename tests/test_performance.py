@@ -122,7 +122,22 @@ def test_end_to_end_accounting_matches_the_performance_model():
     checkpoint = perfmodel.CHECKPOINT_SHARE * mod.SEGMENT_SECONDS
     assert mod.end_to_end(step, 524_288, startup, validation, checkpoint) == pytest.approx(
         p.end_to_end_tokens_per_second, rel=0.002)
-    assert mod.miss(130.0, 100.0)["over_25_percent"] and not mod.miss(80.0, 100.0)["over_25_percent"]
+    # The excluded steps' tokens count: 11 steps of 2 s inside the startup add 11 batches.
+    assert mod.end_to_end(2.0, 524_288, 22.0, 0.0, 0.0, 11) == pytest.approx(
+        (11 + (mod.SEGMENT_SECONDS - 22.0) / 2.0) * 524_288 / mod.SEGMENT_SECONDS)
+    # A miss is the gap as a share of the measurement, as PROTOCOL.md chapter 1 rule 7 words it.
+    assert mod.miss(78.0, 100.0)["over_25_percent"]          # 22 short of 100 is 28% of 78
+    assert not mod.miss(125.0, 100.0)["over_25_percent"]     # 25 over 100 is 20% of 125
+    assert mod.miss(130.0, 100.0)["miss_share_of_measured"] == pytest.approx(30 / 130)
+
+
+def test_utilization_uses_the_newest_measured_ceiling(tmp_path):
+    mod = load("measure_throughput")
+    with pytest.raises(SystemExit, match="run scripts/gemm_bench.py first"):
+        mod.measured_ceiling(tmp_path)
+    (tmp_path / "gemm-2026-12-23.json").write_text('{"ceiling_tflops": 151.5}', encoding="utf-8")
+    (tmp_path / "gemm-2026-12-24.json").write_text('{"ceiling_tflops": 149.0}', encoding="utf-8")
+    assert mod.measured_ceiling(tmp_path) == ("gemm-2026-12-24.json", 149.0)
 
 
 def test_heavy_jobs_refuse_a_busy_machine(tmp_path, monkeypatch):
