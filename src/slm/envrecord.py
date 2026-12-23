@@ -22,6 +22,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from slm.protocol import current_protocol_sha256
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = REPO_ROOT / "results"
 SCHEMA_VERSION = 1
@@ -45,6 +47,7 @@ REQUIRED: dict[str, tuple[type, ...]] = {
     "recorded_at": (str,),
     "revision": (str,),
     "revision_dirty": (bool,),
+    "protocol_sha256": (str,),
     "python": (str,),
     "os": (str,),
     "platform": (str,),
@@ -167,6 +170,7 @@ def environment_record(
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "revision": revision,
         "revision_dirty": dirty,
+        "protocol_sha256": current_protocol_sha256(),
         "python": platform.python_version(),
         "os": platform.platform(),
         "platform": platform_kind(),
@@ -243,6 +247,8 @@ def validate_results(doc: Any) -> list[str]:
         errors.append(f"environment.platform {env['platform']!r} is not one of {sorted(PLATFORMS)}")
     if len(env["revision"]) != 40:
         errors.append("environment.revision is not a full commit hash")
+    if len(env["protocol_sha256"]) != 64:
+        errors.append("environment.protocol_sha256 is not a SHA-256 hex digest")
     if env["device"] == "cuda":
         errors += [f"environment.{k} is null on a CUDA run" for k in GPU_FIELDS if env[k] is None]
         if env["clocks_mhz"] is not None and set(env["clocks_mhz"]) != CLOCK_KEYS:

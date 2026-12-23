@@ -14,6 +14,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history, so results files can be checked against the
+          # protocol committed at their own revision.
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"

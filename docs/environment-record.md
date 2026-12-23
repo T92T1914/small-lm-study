@@ -11,6 +11,7 @@ Every results file in `results/` holds an `environment` object written by `slm.e
 | `schema_version` | Version of this field list, 1 today |
 | `recorded_at` | UTC time the record was taken |
 | `revision`, `revision_dirty` | Full commit hash of the checkout, and whether tracked files differed from it |
+| `protocol_sha256` | SHA-256 of `PROTOCOL.md` with LF line endings. The schema test requires it to equal the hash of `PROTOCOL.md` committed at `revision` |
 | `python`, `os`, `platform` | Python version, the operating system string, and `native-windows`, `wsl2`, `linux` or `other` |
 | `torch`, `triton`, `cuda`, `cudnn` | Library versions. `cuda` is the CUDA version torch was built with, and `cudnn` the integer torch reports, such as 92600 for 9.26 |
 | `device`, `gpu`, `driver`, `compute_capability` | `cuda` or `cpu`, then the card name, the driver version from `nvidia-smi` and the compute capability |

@@ -1,0 +1,219 @@
+# Study protocol
+
+This protocol fixes the hypotheses, metrics, benchmarks, seeds, statistical methods, compute caps and test set rules of Small Language Model Study before any training result or timing exists. It was committed on December 23, 2026, after the model and its correctness tests and before the first training run. Its purpose is to make every later deviation visible. It does not make a result correct, and preregistration helps only when it is followed ([Nosek and colleagues, 2018](https://doi.org/10.1073/pnas.1708274114)).
+
+## How the protocol is used
+
+Every results file records the SHA-256 hash of this file, computed over its bytes with line endings normalized to LF (`slm.protocol.protocol_sha256`). A test fails when a results file names a hash other than the hash of `PROTOCOL.md` at the commit the results file records. A change to this file is an amendment. An amendment is its own commit with a subject that starts with `Amend the protocol`, it is listed in the amendment log at the end of this file with its reason, and it never changes a hypothesis, a metric or a test set rule after the result it concerns has been seen. A result produced under an earlier version keeps that version's hash.
+
+The machine readable block at the end holds the seeds, the test set scoring caps and the compute caps. Code reads them from there, so the prose and the code cannot disagree.
+
+## Shared model and training recipe
+
+Every pretraining run uses the GPT-2 architecture in `src/slm/model.py`, the GPT-2 tokenizer through tiktoken, context 1024, and the recipe of llm.c's GPT-2 124M run ([llm.c discussion 481](https://github.com/karpathy/llm.c/discussions/481)): AdamW with betas 0.9 and 0.95, weight decay 0.1 on weight matrices and embeddings and none on biases or LayerNorm, gradient clipping at 1.0, a batch of 524,288 tokens, a maximum learning rate of 6e-4, linear warmup over 3.71% of the steps (700 of 18,865 in the reference run), then linear decay to zero. Training runs in bfloat16 autocast with float32 master weights. The vocabulary is padded to 50,304 for speed in training, with the padded rows never used as targets, and FLOPs are counted at the stated vocabulary under the rule in the performance chapter.
+
+The seed of a run sets the weight initialization and the order of data shards and sequences. The sweep uses the same learning rate, batch and warmup fraction at every size. A smaller model would likely reach a lower loss with a tuned learning rate, so the sweep measures this recipe, not each size's best loss, and the README says so.
+
+Validation loss is the mean cross entropy per token over the whole FineWeb validation shard, the first 100,000,000 tokens of the tokenized FineWeb `sample-10BT` stream, which no training run reads. During training a cheaper estimate over its first 10,485,760 tokens is logged every 250 steps. The data chapter commits the shard's hash.
+
+## Chapter 1: performance model
+
+The throughput predictions are committed in `docs/performance-model.md` before any timing runs. The rules here fix how predictions are checked.
+
+1. FLOPs per token for forward and backward are 6N + 12 L d T, with N every weight of the model, both embeddings included and no biases, L layers, width d and context T. At vocabulary 50,257, GPT-2 124M gives 859.4M FLOPs per token. The code logs 6N beside it, because how the last layer is counted is part of the known gap between the Kaplan and Chinchilla fits ([Porian and colleagues, 2024](https://arxiv.org/abs/2406.19146)).
+2. Model FLOPs utilization is reported against the measured bfloat16 GEMM ceiling of the card and beside NVIDIA's rated 165.2 TFLOPS for dense bfloat16 with float32 accumulation ([Ada whitepaper](https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf)).
+3. Timing uses CUDA events with a synchronize before each reading. The first `torch.compile` step and the 10 steps after it are excluded.
+4. Short window throughput and end to end throughput are reported separately.
+5. A timing is sampled until the 95% interval half width falls within 5% of the running mean, with at least 50 and at most 500 samples.
+6. Differences under 3% count as noise.
+7. Every prediction that misses its measurement by more than 25% carries a reason or the words not explained.
+
+Before the scaling sweep, the lane proposes under the queue whether the long runs go native or under WSL2, from chapter 1's measured numbers.
+
+## Chapter 2: scaling sweep and prediction
+
+**H1.** The main run's final validation loss falls inside the 95% prediction interval that the sweep's fit gives for N = 124,439,808 and D = 9,890,693,120 tokens.
+
+| Size | Layers | Width | Heads | Parameters N | Tokens at 20 per parameter | Steps | Overtrained run, 80 per parameter |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| S1 | 6 | 384 | 6 | 30,339,456 | 0.607B | 1,158 | 2.427B, 4,630 steps |
+| S2 | 8 | 512 | 8 | 51,475,968 | 1.030B | 1,964 | 4.118B, 7,855 steps |
+| S3 | 10 | 640 | 10 | 82,056,320 | 1.641B | 3,131 | none |
+| S4 | 12 | 768 | 12 | 124,439,808 | 2.489B | 4,748 | none |
+
+Parameter counts include both embeddings at vocabulary 50,257. Steps are tokens divided by 524,288, rounded up. All six runs use seed 0 and train on FineWeb. The S4 run is also the FineWeb arm of the data ablation.
+
+The primary fit is L(N, D) = E + A / N^alpha + B / D^beta on the six final validation losses, fitted as in Hoffmann and colleagues ([2022](https://arxiv.org/abs/2203.15556)): Huber loss with delta 1e-3 on the log of the loss, minimized by L-BFGS from a grid of starting points, keeping the best. Six points against five parameters leave the fit weakly constrained, so the prediction interval comes from refitting on every subset that leaves one run out and on 1,000 bootstrap resamples of the residuals, and the reported interval is the wider of the two. The secondary fit is L(C) = E + K / C^gamma over the four runs at 20 tokens per parameter, with C = 6ND. The fit, both predictions and their intervals are committed before the main run starts. The README reports the measured loss against them, a miss included.
+
+## Chapter 3: seed spread
+
+S2 at 1.030B tokens is trained with seeds 0, 1 and 2. The sweep's S2 run is seed 0. The result is the standard deviation of the three final validation losses and the range of HellaSwag `acc_norm` at 0 shot, reported beside every single seed comparison in the README. A test fails if any row that the protocol gives three seeds has fewer. The spread is descriptive and carries no hypothesis.
+
+## Chapter 4: main run
+
+The main run trains GPT-2 124M with seed 0 for 18,865 steps, 9,890,693,120 tokens of FineWeb, as llm.c did. It saves full checkpoints with optimizer, random number and data position state for resuming, and bfloat16 weight checkpoints for the induction study at step 0, every 50 steps to step 2,000, every 250 steps to step 10,000, then every 1,000 steps and at the last step, 82 in all.
+
+The README reports the final validation loss on the full validation shard beside about 3.29 from llm.c after 10B tokens, with 3.28 from the modded nanogpt speedrun as a stretch ([modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt)). Both are other trainers' numbers on their own validation sets, so they are reference points, not tests.
+
+**H2.** On HellaSwag `acc_norm` at 0 shot under the pinned harness, this model is not more than 1.5 points below OpenAI GPT-2 124M: the lower end of the 95% interval of the paired difference (this model minus GPT-2) is above minus 1.5 points. At the planning values below (accuracy 0.30, correlation 0.5, standard error 0.46 points) the test has power of about 0.91 when the true difference is zero. HellaSwag `acc` and `acc_norm` at 0 and 10 shot are all reported. llm.c's own HellaSwag script, which gave 29.9 for its run and 29.55 for OpenAI GPT-2 124M, is run once on the final model as a check that the pipeline matches, and is never the comparison.
+
+During the run, HellaSwag is scored with llm.c's script on its validation split every 2,000 steps and at the last step, 10 scorings, for the curve in the README. These scorings are logged as monitoring and capped. The step count and schedule are fixed, so no training decision can depend on them.
+
+## Chapter 5: data ablation
+
+FineWeb-Edu `sample-10BT` trains a second S4 model with seed 0 for 2.489B tokens, the same budget as the sweep's S4 FineWeb run. Both are scored on the core suite under the pinned harness.
+
+**H3.** FineWeb-Edu gives a higher score than FineWeb on the two primary metrics: ARC-Easy `acc_norm` at 0 shot and MMLU in continuation form (`mmlu_continuation`) `acc` at 0 shot. Each is a two sided test of the paired difference at level 0.05 with Holm's correction over the two. The FineWeb-Edu card reports gains on MMLU, ARC and OpenBookQA as a plot only ([FineWeb-Edu card](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)), which is the claim under test. Every other core benchmark is secondary and reported with its interval and no test.
+
+## Chapter 6: evaluation
+
+All models are scored by `lm-evaluation-harness` at one pinned version and one task configuration, committed as an amendment before the first test scoring, with `--log_samples` so that every number can be recomputed from the logged samples. The task names, shots and metrics below are fixed now.
+
+| Benchmark | Harness task | Split | Questions | Chance | Metric | Role |
+| --- | --- | --- | --- | --- | --- | --- |
+| HellaSwag | `hellaswag` | validation | 10,042 | 25% | `acc_norm`, `acc` | core, H2 |
+| LAMBADA | `lambada_openai` | test | 5,153 | about 0% | `acc`, perplexity | core |
+| PIQA | `piqa` | validation | 1,838 | 50% | `acc_norm` | core |
+| ARC-Easy | `arc_easy` | test | 2,376 | about 25% | `acc_norm` | core, H3 |
+| SciQ | `sciq` | test | 1,000 | 25% | `acc_norm` | core |
+| MMLU, continuation form | `mmlu_continuation` | test | 14,042 | 25% | `acc` | core, H3 |
+| WinoGrande | `winogrande` | validation | 1,267 | 50% | `acc` | labeled at chance if inside the chance interval |
+| ARC-Challenge | `arc_challenge` | test | 1,172 | about 25% | `acc_norm` | labeled at chance if inside the chance interval |
+
+Chance for a multiple choice benchmark is the mean over its questions of one over the number of choices, computed from the data. Every row shows the question count, the chance level, the accuracy with its standard error, a continuous metric and the training tokens of each model. The continuous metric is the mean log likelihood the model assigns to the correct answer, read from the logged samples, because continuous metrics are less noisy than accuracy at this scale ([Madaan and colleagues, 2024](https://arxiv.org/abs/2406.10229)). All benchmarks are scored at 0 shot, and HellaSwag also at 10 shot. No subset of a benchmark is used for any comparison.
+
+The models are this study's main run, OpenAI GPT-2 124M (training tokens not published), Pythia-160M at its final checkpoint (about 300B tokens) and SmolLM2-135M (2T tokens), each at a Hugging Face commit pinned in the same amendment as the harness.
+
+Statistics follow Miller ([2024](https://arxiv.org/abs/2411.00640)). A score's standard error is the standard error of the mean over questions, clustered by subject for MMLU. A comparison of two models on the same benchmark reports the paired difference, its standard error, a 95% interval and the correlation of the two models' per question scores. A set with fewer than 300 items uses a Wilson interval for a single score. The README test asserts that every number in the README equals its recomputation from the logged samples.
+
+### Power
+
+For two models near accuracy p on n shared questions with per question correlation rho, the paired difference has variance p(1 - p) + p(1 - p) - 2 rho p(1 - p), and the smallest difference a two sided test at 0.05 detects with power 0.80 is (1.960 + 0.842) times the square root of that variance over n. The planning values are rho = 0.5, the value of Miller's worked example, and accuracies near those published for GPT-2 124M class models. Where each arm averages three seeds, the per question variance is multiplied by (1 + 2 rho_seed) / 3 with rho_seed = 0.5. `slm.power` computes the table, and a test asserts that this table equals its recomputation.
+
+| Benchmark | Questions | Planning accuracy | Detectable difference, one seed | Three seeds per arm |
+| --- | --- | --- | --- | --- |
+| HellaSwag | 10,042 | 0.30 | 1.28 points | 1.05 points |
+| LAMBADA | 5,153 | 0.33 | 1.84 points | 1.50 points |
+| PIQA | 1,838 | 0.63 | 3.16 points | 2.58 points |
+| ARC-Easy | 2,376 | 0.42 | 2.84 points | 2.32 points |
+| SciQ | 1,000 | 0.75 | 3.84 points | 3.13 points |
+| MMLU, continuation form | 14,042 | 0.30 | 1.08 points | 0.88 points |
+| GSM8K | 1,319 | 0.10 | 2.31 points | 1.89 points |
+| Synthetic arithmetic | 10,000 | 0.50 | 1.40 points | 1.14 points |
+
+The data ablation's primary metrics can detect about 2.8 points on ARC-Easy and 1.1 points on MMLU. A smaller true effect would likely read as no difference, and the README reports the interval either way. The MMLU figure ignores clustering by subject, so the clustered analysis will detect less.
+
+## Chapter 7: contamination
+
+Every evaluation and fine tuning set is hashed with SHA-256 as downloaded, and the hashes are committed. A scan in the style of GPT-3 ([Brown and colleagues, 2020](https://arxiv.org/abs/2005.14165)) lowercases text, removes punctuation, splits on whitespace and marks an evaluation item as overlapping when any of its word 13 grams occurs in the training shards. GPT-3 filtered its training data with 13 grams and analyzed overlap with n between 8 and 13 by dataset. This study fixes n at 13 for every set, and the report counts the items shorter than 13 words, which the scan cannot flag. The report gives the overlapping fraction of each set. It covers the FineWeb and FineWeb-Edu training shards against every benchmark above, and the fine tuning training sets against GSM8K test, the arithmetic test set and the core benchmarks. A threshold test fails when any benchmark has more than 5% of its items overlapping. A benchmark over the threshold is still reported on all items, with its score on the items that do not overlap reported beside it as secondary. String matching misses paraphrased items ([Yang and colleagues, 2023](https://arxiv.org/abs/2311.04850)), so the report states that limit.
+
+## Chapter 8: fine tuning
+
+Two arms compare full fine tuning with LoRA at ranks 16, 64 and 256, with alpha equal to twice the rank and adapters on every linear layer of attention and MLP, the settings of Biderman and colleagues ([2024](https://arxiv.org/abs/2405.09673)).
+
+1. This study's main run model on synthetic arithmetic. Each problem is either addition of two integers with 1 to 5 digits or multiplication of two integers with 1 to 3 digits, half of each, written as `a+b=` or `a*b=` with the answer in plain digits. The training set holds 100,000 problems from seed 1000, the validation set 2,000 from seed 1001 and the test set 10,000 from seed 1002. A problem that appears in the test set is removed from training and validation.
+2. SmolLM2-360M on GSM8K. The validation set is 500 problems drawn from the GSM8K training split with seed 2000, and the rest of the training split is the training set. The test set is GSM8K test, 1,319 problems.
+
+Each method gets the same tuning budget: four learning rates at seed 0, chosen on the validation set only. The grids are 1e-5, 2e-5, 5e-5 and 1e-4 for full fine tuning and 1e-4, 2e-4, 5e-4 and 1e-3 for LoRA. GSM8K runs 3 epochs at 32 sequences per batch and length 512. Arithmetic runs 1 epoch at 64 sequences per batch. The chosen learning rate is then run with seeds 0, 1 and 2, and each of those runs is scored once on the test set. The target metric is exact match of the final answer under greedy decoding with at most 256 new tokens, in the training format at 0 shot. Forgetting is the change from the base model in mean `acc_norm` over HellaSwag, PIQA, ARC-Easy and SciQ, and in LAMBADA `acc`.
+
+**H4a.** On both arms, full fine tuning reaches a higher target accuracy than LoRA at each rank, by a paired difference over test questions of the three seed averages, two sided at 0.05 with Holm's correction over the three ranks within each arm.
+
+**H4b.** On both arms, LoRA at each rank loses less of the core suite than full fine tuning.
+
+Expected validation accuracy against the number of learning rates tried is reported for each method ([Dodge and colleagues, 2019](https://arxiv.org/abs/1909.03004)). SmolLM2-360M base scores 3.2 on GSM8K at 5 shot on its card ([model card](https://huggingface.co/HuggingFaceTB/SmolLM2-360M)), and it is also scored here at 0 shot in the training format as the base row.
+
+## Chapter 9: interpretability
+
+The induction score of an attention head is its mean attention weight, over 200 sequences of 50 random tokens repeated once with seed 3000, from each position in the repeat to the position just after the same token's first occurrence. The tokens are drawn uniformly from ids 1,000 to 49,999 so that rare and special tokens are excluded. Every head of the main run is scored at all 82 bfloat16 checkpoints, and the curve is aligned with the training loss.
+
+The causal test uses a two layer attention only model with 8 heads of 64, context 1024 and no MLP, trained with seed 0 on 1B FineWeb tokens under the shared recipe. Activation patching follows Zhang and Nanda ([2024](https://arxiv.org/abs/2309.16042)) with symmetric token replacement and no Gaussian noise. The clean input is a sequence of 50 random tokens repeated once. The corrupted input keeps the second half and replaces the first half with 50 other random tokens, so the second half is no longer a repeat. The metric is the mean log probability of the correct next token over positions in the second half. Zhang and Nanda recommend logit difference and advise against probability as a metric, but a logit difference needs a counterfactual answer token, and in this corrupted input no token is the answer an induction head would copy. The mean log probability is therefore the primary metric, and the mean logit of the correct token is reported beside it. Each head's output at every position is patched from the clean run into the corrupted run, one head at a time, and the effect is the recovered fraction (patched minus corrupted) over (clean minus corrupted), averaged over 500 input pairs with seed 3001.
+
+**H5.** In the two layer model, at least one layer 1 head with induction score of at least 0.4 recovers at least 50% of the metric when patched alone.
+
+The 124M alignment is descriptive. The report gives the step at which the summed induction score of the main run's heads rises fastest and the step range of any bump in the training loss, and makes no causal claim about the 124M model, since evidence there is correlational ([Olsson and colleagues, 2022](https://arxiv.org/abs/2209.11895)).
+
+## Test set rules
+
+Selection of learning rates, checkpoints and formats uses validation sets only. A test scoring is any scoring of a split marked test in the evaluation table, the GSM8K test set or the arithmetic test set, and it runs only through `slm.guard.authorize_test_scoring`, which appends the model, task, shots, purpose, revision, protocol hash and time to `ledger/test-scorings.jsonl` before the scoring starts and refuses a scoring past the cap. The caps are:
+
+1. One final scoring per model, task and shot setting.
+2. One rerun per model, task and shot setting, only after a recorded technical failure, with the failure written in the ledger entry.
+3. Ten monitoring scorings per training run, for HellaSwag with llm.c's script during the main run.
+
+A scoring that the guard refused does not run. A rerun replaces the failed scoring and both stay in the ledger.
+
+## Compute caps
+
+Caps are in card hours on the RTX 4090 and include evaluation inside the chapter. The total is about twice the main run's cap, since one llm.c run of 10B tokens on a 4090 capped at 350 W took about 20 hours ([rhysjones/gpt2-124M-edu-fineweb-10B](https://huggingface.co/rhysjones/gpt2-124M-edu-fineweb-10B)) and the sweep, seeds and ablation come on top. Exceeding a chapter's cap needs an amendment before the excess is spent.
+
+| Chapter | Cap |
+| --- | --- |
+| Performance model and short measured run | 3 hours |
+| Scaling sweep | 18 hours |
+| Seed spread | 3 hours |
+| Main run | 40 hours |
+| FineWeb-Edu arm | 7 hours |
+| Evaluation of all models | 3 hours |
+| Fine tuning, both arms | 5 hours |
+| Interpretability | 1 hour |
+| Total | 80 hours |
+
+## Machine readable block
+
+```json
+{
+  "protocol_version": 1,
+  "seeds": {
+    "sweep": [0],
+    "seed_spread_S2": [0, 1, 2],
+    "main_run": [0],
+    "fineweb_edu_arm": [0],
+    "fine_tuning_lr_search": [0],
+    "fine_tuning_final": [0, 1, 2],
+    "arithmetic_data": {"train": 1000, "validation": 1001, "test": 1002},
+    "gsm8k_validation_split": 2000,
+    "induction_sequences": 3000,
+    "patching_pairs": 3001,
+    "attention_only_model": [0]
+  },
+  "induction_checkpoints": {
+    "every_50_to": 2000,
+    "every_250_to": 10000,
+    "every_1000_after": true,
+    "main_run_steps": 18865,
+    "count": 82
+  },
+  "test_splits": {
+    "hellaswag": "validation",
+    "lambada_openai": "test",
+    "piqa": "validation",
+    "arc_easy": "test",
+    "sciq": "test",
+    "mmlu_continuation": "test",
+    "winogrande": "validation",
+    "arc_challenge": "test",
+    "gsm8k": "test",
+    "arithmetic": "test"
+  },
+  "test_scoring_caps": {
+    "final": 1,
+    "rerun": 1,
+    "monitoring_per_run": 10
+  },
+  "compute_caps_hours": {
+    "performance": 3,
+    "scaling_sweep": 18,
+    "seed_spread": 3,
+    "main_run": 40,
+    "fineweb_edu_arm": 7,
+    "evaluation": 3,
+    "fine_tuning": 5,
+    "interpretability": 1,
+    "total": 80
+  }
+}
+```
+
+## Amendment log
+
+No amendments yet.
