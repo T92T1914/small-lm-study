@@ -298,5 +298,10 @@ def test_validation_loss_is_the_mean_over_the_first_tokens_in_order(shards):
         _, want = t.model(data[:-1].view(10, 32), data[1:].view(10, 32))
     assert got == pytest.approx(want.item(), rel=1e-5)
     assert t.model.training
+    seen = []
+    forward = t.model.forward
+    t.model.forward = lambda *a, **k: (seen.append(torch.is_grad_enabled()), forward(*a, **k))[1]
+    validation_loss(t.model, shards[0], tokens=32 * 4, batch=4, device="cpu")
+    assert seen == [False]  # no autograd graph is built during validation
     with pytest.raises(ValueError, match="fewer than"):
         validation_loss(t.model, shards[0], tokens=32 * 100, batch=4, device="cpu")

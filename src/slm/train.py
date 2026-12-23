@@ -214,8 +214,9 @@ class Trainer:
 
 
 @torch.no_grad()
+@torch.no_grad()
 def validation_loss(model: GPT, path: Path, tokens: int, batch: int, device: str) -> float:
-    """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order."""
+    """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order, with no gradients kept."""
     context = model.config.block_size
     data = load_tokens(Path(path))
     sequences = tokens // context
