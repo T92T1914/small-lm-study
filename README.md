@@ -33,7 +33,7 @@ For the main run, the reference points are a validation loss of about 3.29 after
 
 ## Environment
 
-The environment is pinned in `requirements.lock`: Python 3.13, torch 2.15.0 built for CUDA 13.2, triton-windows 3.9 for `torch.compile` on Windows, and tiktoken for the GPT-2 tokenizer. On a machine with an NVIDIA GPU it installs and checks with these commands.
+The environment is pinned in `requirements.lock`: Python 3.13, torch 2.15.0 built for CUDA 13.2, triton-windows 3.9 for `torch.compile` on Windows, and tiktoken for the GPT-2 tokenizer. On the Windows 11 machine with the RTX 4090 it installs and checks with these commands.
 
 ```
 python -m pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cu132
