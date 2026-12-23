@@ -14,8 +14,10 @@ from slm.protocol import (
     current_protocol_sha256,
     induction_checkpoint_steps,
     machine_block,
+    REPO_ROOT,
     protocol_errors,
     protocol_sha256,
+    protocol_sha256_at,
 )
 
 
@@ -38,13 +40,13 @@ def test_results_file_naming_another_protocol_hash_fails():
 
     first = subprocess.run(
         ["git", "log", "--diff-filter=A", "--format=%H", "--", "PROTOCOL.md"],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, cwd=REPO_ROOT,
     ).stdout.split()
     if not first:
         pytest.skip("PROTOCOL.md is not committed yet")
     env["revision"] = first[-1]
     env["protocol_sha256"] = protocol_sha256(
-        subprocess.run(["git", "show", f"{first[-1]}:PROTOCOL.md"], capture_output=True, check=True).stdout
+        subprocess.run(["git", "show", f"{first[-1]}:PROTOCOL.md"], capture_output=True, check=True, cwd=REPO_ROOT).stdout
     )
     assert protocol_errors({"environment": env}) == []
     planted = copy.deepcopy(env)
@@ -55,16 +57,29 @@ def test_results_file_naming_another_protocol_hash_fails():
 def test_results_file_at_a_revision_without_the_protocol_fails():
     env = {"protocol_sha256": "0" * 64, "revision": "0" * 40}
     assert "is not committed" in protocol_errors({"environment": env})[0]
+    env["revision"] = "--output=x"
+    assert protocol_errors({"environment": env}) == ["environment.revision is not a full commit hash"]
 
 
 def test_fresh_record_names_the_current_protocol():
     assert len(current_protocol_sha256()) == 64
 
 
-def test_compute_caps_add_up(block):
+def test_compute_caps_add_up_and_follow_the_flops_shares(block):
     caps = block["compute_caps_hours"]
-    assert sum(v for k, v in caps.items() if k != "total") == caps["total"]
-    assert caps["total"] == 2 * caps["main_run"]
+    assert sum(v for k, v in caps.items() if k != "total") == caps["total"] == 92
+    # 6ND of each chapter over 6ND of the main run, from the sweep table.
+    n = {"S1": 30_339_456, "S2": 51_475_968, "S3": 82_056_320, "S4": 124_439_808}
+    main = n["S4"] * 18_865 * 524_288
+    sweep = sum(n[s] * 20 * n[s] for s in n) + 80 * n["S1"] ** 2 + 80 * n["S2"] ** 2
+    shares = {"scaling_sweep": sweep / main, "seed_spread": 2 * 20 * n["S2"] ** 2 / main,
+              "fineweb_edu_arm": 20 * n["S4"] ** 2 / main}
+    assert [round(shares[k], 2) for k in shares] == [0.65, 0.09, 0.25]
+    import math
+    for k, share in shares.items():
+        # The protocol gives the shares to two decimals and rounds the product up.
+        assert caps[k] == math.ceil(round(share, 2) * 30 * 1.33), k
+    assert caps["main_run"] == round(30 * 1.33)
 
 
 def test_seed_lists_give_three_seeds_where_the_protocol_says_three(block):
@@ -98,23 +113,58 @@ def test_power_matches_a_hand_calculation():
 
 
 def test_committed_ledger_is_within_the_caps(block):
-    assert cap_violations(read_ledger(LEDGER), block) == []
+    entries = read_ledger(LEDGER)
+    assert cap_violations(entries, block) == []
+    for e in entries:
+        assert e["protocol_sha256"] == protocol_sha256_at(e["revision"]), e
 
 
-def test_guard_allows_one_final_and_refuses_a_second(tmp_path, block):
+@pytest.fixture
+def clean_tree(monkeypatch):
+    """Let the guard run in a working tree that is being edited, as during development."""
+    from slm import guard
+
+    monkeypatch.setattr(guard, "git_revision", lambda: ("a" * 40, False))
+    monkeypatch.setattr(guard, "protocol_sha256_at", lambda rev: current_protocol_sha256())
+
+
+def test_guard_refuses_a_dirty_tree_or_an_uncommitted_protocol(tmp_path, monkeypatch):
+    from slm import guard
+
     ledger = tmp_path / "ledger.jsonl"
-    entry = authorize_test_scoring(model="m", task="hellaswag", shots=0, purpose="final", ledger=ledger, block=block)
+    monkeypatch.setattr(guard, "git_revision", lambda: ("a" * 40, True))
+    with pytest.raises(ScoringRefused, match="tracked files differ"):
+        authorize_test_scoring(model="m", task="piqa", shots=0, purpose="final", ledger=ledger)
+    monkeypatch.setattr(guard, "git_revision", lambda: ("a" * 40, False))
+    monkeypatch.setattr(guard, "protocol_sha256_at", lambda rev: "0" * 64)
+    with pytest.raises(ScoringRefused, match="PROTOCOL.md differs"):
+        authorize_test_scoring(model="m", task="piqa", shots=0, purpose="final", ledger=ledger)
+    assert not ledger.exists()
+
+
+def test_guard_refuses_bad_shots_and_models(tmp_path, clean_tree):
+    ledger = tmp_path / "ledger.jsonl"
+    with pytest.raises(ScoringRefused, match="shots must be"):
+        authorize_test_scoring(model="m", task="piqa", shots="0", purpose="final", ledger=ledger)
+    with pytest.raises(ScoringRefused, match="model must be"):
+        authorize_test_scoring(model=" ", task="piqa", shots=0, purpose="final", ledger=ledger)
+    assert not ledger.exists()
+
+
+def test_guard_allows_one_final_and_refuses_a_second(tmp_path, clean_tree):
+    ledger = tmp_path / "ledger.jsonl"
+    entry = authorize_test_scoring(model="m", task="hellaswag", shots=0, purpose="final", ledger=ledger)
     assert entry["protocol_sha256"] == current_protocol_sha256()
     with pytest.raises(ScoringRefused, match="more than 1 final"):
-        authorize_test_scoring(model="m", task="hellaswag", shots=0, purpose="final", ledger=ledger, block=block)
+        authorize_test_scoring(model="m", task="hellaswag", shots=0, purpose="final", ledger=ledger)
     assert len(read_ledger(ledger)) == 1
     # Another shot setting is another configuration.
-    authorize_test_scoring(model="m", task="hellaswag", shots=10, purpose="final", ledger=ledger, block=block)
+    authorize_test_scoring(model="m", task="hellaswag", shots=10, purpose="final", ledger=ledger)
 
 
-def test_guard_rerun_rules(tmp_path, block):
+def test_guard_rerun_rules(tmp_path, clean_tree):
     ledger = tmp_path / "ledger.jsonl"
-    kw = dict(model="m", task="piqa", shots=0, ledger=ledger, block=block)
+    kw = dict(model="m", task="piqa", shots=0, ledger=ledger)
     with pytest.raises(ScoringRefused, match="no final scoring before it"):
         authorize_test_scoring(purpose="rerun", reason="driver crash", **kw)
     authorize_test_scoring(purpose="final", **kw)
@@ -126,22 +176,26 @@ def test_guard_rerun_rules(tmp_path, block):
     assert [e["purpose"] for e in read_ledger(ledger)] == ["final", "rerun"]
 
 
-def test_guard_caps_monitoring_per_run(tmp_path, block):
+def test_guard_caps_monitoring_and_limits_it_to_hellaswag_in_the_main_run(tmp_path, clean_tree):
     ledger = tmp_path / "ledger.jsonl"
     for step in range(10):
         authorize_test_scoring(model=f"main@{step}", task="hellaswag", shots=0, purpose="monitoring",
-                               run="main", ledger=ledger, block=block)
+                               run="main_run", ledger=ledger)
     with pytest.raises(ScoringRefused, match="more than 10 monitoring"):
         authorize_test_scoring(model="main@10", task="hellaswag", shots=0, purpose="monitoring",
-                               run="main", ledger=ledger, block=block)
-    with pytest.raises(ScoringRefused, match="needs the training run"):
-        authorize_test_scoring(model="x", task="hellaswag", shots=0, purpose="monitoring", ledger=ledger, block=block)
+                               run="main_run", ledger=ledger)
+    for task, shots, run in (("arc_easy", 0, "main_run"), ("hellaswag", 10, "main_run"),
+                             ("hellaswag", 0, "edu_arm"), ("hellaswag", 0, None)):
+        with pytest.raises(ScoringRefused, match="monitoring is allowed only"):
+            authorize_test_scoring(model="x", task=task, shots=shots, purpose="monitoring",
+                                   run=run, ledger=ledger)
+    assert len(read_ledger(ledger)) == 10
 
 
-def test_guard_refuses_unknown_tasks_and_purposes(tmp_path, block):
+def test_guard_refuses_unknown_tasks_and_purposes(tmp_path, clean_tree):
     ledger = tmp_path / "ledger.jsonl"
-    with pytest.raises(ScoringRefused, match="not a test split"):
-        authorize_test_scoring(model="m", task="hellaswag_subset", shots=0, purpose="final", ledger=ledger, block=block)
+    with pytest.raises(ScoringRefused, match="not a held out split"):
+        authorize_test_scoring(model="m", task="hellaswag_subset", shots=0, purpose="final", ledger=ledger)
     with pytest.raises(ScoringRefused, match="purpose"):
-        authorize_test_scoring(model="m", task="piqa", shots=0, purpose="peek", ledger=ledger, block=block)
+        authorize_test_scoring(model="m", task="piqa", shots=0, purpose="peek", ledger=ledger)
     assert not ledger.exists()

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from slm.envrecord import git_revision
-from slm.protocol import REPO_ROOT, current_protocol_sha256, machine_block
+from slm.protocol import REPO_ROOT, current_protocol_sha256, machine_block, protocol_sha256_at
 
 LEDGER = REPO_ROOT / "ledger" / "test-scorings.jsonl"
 PURPOSES = ("final", "rerun", "monitoring")
@@ -37,12 +37,19 @@ def _key(entry: dict[str, Any]) -> tuple:
 
 def cap_violations(entries: list[dict[str, Any]], block: dict[str, Any]) -> list[str]:
     """Every way a list of ledger entries breaks the caps, in ledger order."""
-    caps, splits = block["test_scoring_caps"], block["test_splits"]
-    finals, reruns, monitoring = Counter(), Counter(), Counter()
+    caps, splits = block["test_scoring_caps"], block["held_out_splits"]
+    finals, reruns = Counter(), Counter()
+    monitoring = 0
     problems = []
     for n, e in enumerate(entries, 1):
+        if not isinstance(e.get("model"), str) or not e["model"].strip():
+            problems.append(f"entry {n}: model must be a non empty name")
+            continue
+        if not isinstance(e.get("shots"), int) or isinstance(e.get("shots"), bool) or e["shots"] < 0:
+            problems.append(f"entry {n}: shots must be a non negative integer")
+            continue
         if e.get("task") not in splits:
-            problems.append(f"entry {n}: task {e.get('task')!r} is not a test split in the protocol")
+            problems.append(f"entry {n}: task {e.get('task')!r} is not a held out split in the protocol")
             continue
         if e.get("purpose") not in PURPOSES:
             problems.append(f"entry {n}: purpose {e.get('purpose')!r} is not one of {PURPOSES}")
@@ -60,25 +67,33 @@ def cap_violations(entries: list[dict[str, Any]], block: dict[str, Any]) -> list
             if reruns[_key(e)] > caps["rerun"]:
                 problems.append(f"entry {n}: more than {caps['rerun']} rerun of {_key(e)}")
         else:
-            if not e.get("run"):
-                problems.append(f"entry {n}: a monitoring scoring needs the training run it belongs to")
+            allowed = (caps["monitoring_task"], caps["monitoring_shots"], caps["monitoring_run"])
+            if (e["task"], e["shots"], e.get("run")) != allowed:
+                problems.append(f"entry {n}: monitoring is allowed only for task, shots and run {allowed}")
                 continue
-            monitoring[e["run"]] += 1
-            if monitoring[e["run"]] > caps["monitoring_per_run"]:
-                problems.append(f"entry {n}: more than {caps['monitoring_per_run']} monitoring scorings in run {e['run']!r}")
+            monitoring += 1
+            if monitoring > caps["monitoring_total"]:
+                problems.append(f"entry {n}: more than {caps['monitoring_total']} monitoring scorings")
     return problems
 
 
 def authorize_test_scoring(
     *, model: str, task: str, shots: int, purpose: str, run: str | None = None,
-    reason: str | None = None, ledger: Path = LEDGER, block: dict[str, Any] | None = None,
+    reason: str | None = None, ledger: Path = LEDGER,
 ) -> dict[str, Any]:
     """Record a test set scoring in the ledger, or raise ScoringRefused.
 
     Call this immediately before the scoring and run nothing if it raises.
+    The caps come from PROTOCOL.md, and the guard refuses to work from a
+    tree whose tracked files or protocol differ from the commit, so the caps
+    it applies are the committed ones.
     """
-    block = block or machine_block()
     revision, dirty = git_revision()
+    if dirty:
+        raise ScoringRefused("tracked files differ from the commit, so the scoring could not be tied to a revision")
+    if protocol_sha256_at(revision) != current_protocol_sha256():
+        raise ScoringRefused("PROTOCOL.md differs from the one committed at the current revision")
+    block = machine_block()
     entry = {
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": model, "task": task, "shots": shots, "purpose": purpose,

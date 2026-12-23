@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PROTOCOL_PATH = REPO_ROOT / "PROTOCOL.md"
 _NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_HEX40 = re.compile(r"[0-9a-f]{40}")
 
 
 def protocol_sha256(content: str | bytes) -> str:
@@ -48,7 +49,9 @@ def protocol_errors(doc: dict[str, Any]) -> list[str]:
     named, revision = env.get("protocol_sha256"), env.get("revision")
     if not isinstance(named, str) or not _HEX64.fullmatch(named):
         return ["environment.protocol_sha256 is not a SHA-256 hex digest"]
-    committed = protocol_sha256_at(revision) if isinstance(revision, str) else None
+    if not isinstance(revision, str) or not _HEX40.fullmatch(revision):
+        return ["environment.revision is not a full commit hash"]
+    committed = protocol_sha256_at(revision)
     if committed is None:
         return [f"PROTOCOL.md is not committed at revision {revision!r}"]
     if named != committed:

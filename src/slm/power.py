@@ -17,7 +17,10 @@ true difference a two sided test at level alpha detects with probability
 When each arm is averaged over k seeds before pairing, the per question
 variance of each arm shrinks to p q (1 + (k - 1) rho_seed) / k, where rho_seed
 is the correlation of one arm's outcomes across seeds. The formula below
-applies that factor to var(d), which holds when both arms share rho_seed.
+applies that factor to all of var(d), which holds when rho is the correlation
+between the two arms' seed averages. If rho is the correlation between single
+runs of the two arms, the true variance is smaller, so the result is
+conservative.
 """
 
 from __future__ import annotations
