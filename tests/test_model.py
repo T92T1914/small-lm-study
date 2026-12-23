@@ -101,9 +101,8 @@ def test_openai_gpt2_logits_match_reference_at_full_context(gpt2_pair):
     assert diff <= LOGIT_ATOL, f"max |logit difference| {diff:.3e}"
 
 
-def test_tolerance_catches_a_small_real_bug(gpt2_pair, monkeypatch):
-    # Exact GELU in place of GPT-2's tanh approximation is one of the smallest
-    # mistakes a GPT-2 port can make. The tolerance has to reject it.
+def test_tolerance_catches_exact_gelu(gpt2_pair, monkeypatch):
+    # Exact GELU in place of GPT-2's tanh approximation.
     ours, idx, ref_logits, _ = gpt2_pair
     monkeypatch.setattr(model_module.MLP, "forward", lambda self, x: self.c_proj(F.gelu(self.c_fc(x))))
     with torch.no_grad():
@@ -111,19 +110,40 @@ def test_tolerance_catches_a_small_real_bug(gpt2_pair, monkeypatch):
     assert (logits - ref_logits).abs().max().item() > 100 * LOGIT_ATOL
 
 
+def test_tolerance_catches_a_wrong_layernorm_epsilon(gpt2_pair):
+    # LayerNorm epsilon 1e-6 in place of GPT-2's 1e-5 is the smallest port
+    # mistake found so far. It moves the logits by about 7e-3.
+    ours, idx, ref_logits, _ = gpt2_pair
+    norms = [m for m in ours.modules() if isinstance(m, torch.nn.LayerNorm)]
+    try:
+        for m in norms:
+            m.eps = 1e-6
+        with torch.no_grad():
+            logits, _ = ours(idx)
+    finally:
+        for m in norms:
+            m.eps = 1e-5
+    assert (logits - ref_logits).abs().max().item() > 5 * LOGIT_ATOL
+
+
 @pytest.mark.gpu
 def test_openai_gpt2_logits_match_reference_on_gpu(gpt2_pair):
-    ours, idx, ref_logits, _ = gpt2_pair
+    ours, idx, ref_logits, ref = gpt2_pair
+    random_idx = torch.randint(0, 50257, (1, 1024), generator=torch.Generator().manual_seed(1234))
+    with torch.no_grad():
+        random_ref = ref(random_idx).logits
     gpu = GPT(GPTConfig()).cuda().eval()
     gpu.load_state_dict(ours.state_dict())
-    # Full float32 matmuls. TF32 would round inputs to 10 mantissa bits.
+    # Full float32 matmuls. TF32 would round inputs to 10 mantissa bits and
+    # moves these logits by about 0.15.
     before = torch.backends.cuda.matmul.fp32_precision
     torch.backends.cuda.matmul.fp32_precision = "ieee"
     try:
-        with torch.no_grad():
-            logits, _ = gpu(idx.cuda())
+        for name, x, expected in (("sentence", idx, ref_logits), ("1024 random tokens", random_idx, random_ref)):
+            with torch.no_grad():
+                logits, _ = gpu(x.cuda())
+            diff = (logits.cpu() - expected).abs().max().item()
+            print(f"GPU float32 max |logit difference| {diff:.3e} on {name}, {torch.cuda.get_device_name(0)}")
+            assert diff <= LOGIT_ATOL, f"{name}: max |logit difference| {diff:.3e}"
     finally:
         torch.backends.cuda.matmul.fp32_precision = before
-    diff = (logits.cpu() - ref_logits).abs().max().item()
-    print(f"GPU float32 max |logit difference| {diff:.3e} on {torch.cuda.get_device_name(0)}")
-    assert diff <= LOGIT_ATOL, f"max |logit difference| {diff:.3e}"
