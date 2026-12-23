@@ -2,7 +2,7 @@
 
 Small Language Model Study is a set of five measured experiments with one language model as their subject. The model will have the shape of GPT-2 124M, follow the training recipe of [llm.c](https://github.com/karpathy/llm.c) and be trained from scratch on 10 billion tokens of [FineWeb](https://huggingface.co/datasets/HuggingFaceFW/fineweb) on a single NVIDIA GeForce RTX 4090. The study asks what one consumer card can establish about scaling, training data, fine tuning, evaluation and interpretability when every reported number is recomputed from logged samples and stated with its uncertainty.
 
-As of December 2026 the repository holds no code and no results. The study protocol will be committed before any training result, so that no hypothesis, metric, benchmark or seed list is chosen after a result has been seen.
+As of December 2026 the repository holds the model, its tests and the study protocol, and no training results. The protocol in [`PROTOCOL.md`](PROTOCOL.md) was committed before any training result, so that no hypothesis, metric, benchmark or seed list is chosen after a result has been seen.
 
 ## Planned measurements
 
@@ -21,7 +21,7 @@ For the main run, the reference points are a validation loss of about 3.29 after
 | Step | Work | Status |
 | --- | --- | --- |
 | 1 | Environment, the model checked against OpenAI GPT-2 124M reference logits, an overfit test, an environment record in every results file, CPU tests in CI | Done. The locked environment, CPU tests in CI, the model checked against OpenAI GPT-2 124M logits ([model correctness](docs/model-correctness.md)) and the [environment record](docs/environment-record.md) exist |
-| 2 | Protocol committed before any training result, with a cap on test set scorings | Not started |
+| 2 | Protocol committed before any training result, with a cap on test set scorings | Done. [`PROTOCOL.md`](PROTOCOL.md) holds the hypotheses, metrics, seeds, power calculation and caps, and a guard logs every test set scoring |
 | 3 | FineWeb and FineWeb-Edu as GPT-2 tokens, evaluation set hashes, the 13 gram scan, a data card for each dataset | Not started |
 | 4 | Performance model with committed throughput predictions, and a training runner that stops at a checkpoint and resumes | Not started |
 | 5 | Scaling sweep and seed replicas | Not started |
