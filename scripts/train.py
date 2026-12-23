@@ -8,7 +8,9 @@ trains from the last checkpoint, and saves a checkpoint and exits when the
 last step is done, when its time is up (110 minutes at most, inside the
 lock's two hours), as soon as a step ends after the user comes back, or at
 the first check after a named process starts (checked every 30 seconds). The
-lock is freed whatever happens. The exit code is 0 when the run finished,
+lock is freed whatever happens. When the checkpoint already holds the last
+step of this configuration, the script exits at once with 0 and checks
+nothing else and touches no lock. The exit code is 0 when the run finished,
 3 when the segment stopped early and should be started again later, 4 when
 it did not start, and 1 when an error ended it, with the error printed.
 """
@@ -26,7 +28,7 @@ from slm.machine import (  # noqa: E402
     LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, running_processes,
 )
 from slm.model import GPTConfig  # noqa: E402
-from slm.train import StopRule, TrainConfig, Trainer, run_segment  # noqa: E402
+from slm.train import StopRule, TrainConfig, Trainer, finished_step, run_segment  # noqa: E402
 
 PADDED_VOCAB = 50_304  # the protocol pads 50,257 for speed, and no token id reaches the padding
 SIZES = {
@@ -112,6 +114,14 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = TrainConfig(model=SIZES[args.size], total_steps=args.steps, seed=args.seed, compile=args.compile)
     shards = shard_paths(list(args.shards))
+    try:
+        done = finished_step(args.checkpoint, cfg, shards)
+    except BaseException as exc:
+        log(f"error: {exc!r}")
+        raise
+    if done is not None:
+        log(f"already finished at step {done}, nothing to do")
+        return FINISHED
     why_not = preflight(args, cfg, shards)
     if why_not:
         log(f"not started: {why_not}")
