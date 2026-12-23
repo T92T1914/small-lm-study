@@ -1,0 +1,104 @@
+"""The statistics of PROTOCOL.md chapter 6, each against a calculation done by hand."""
+
+import math
+import random
+
+import numpy as np
+import pytest
+
+from slm.stats import (
+    bootstrap_ratio_of_means,
+    clustered_se,
+    holm,
+    holm_adjusted,
+    mean_se,
+    paired_difference,
+    two_sided_p,
+    wilson_interval,
+)
+
+
+def test_mean_se_uses_the_sample_variance_over_n():
+    # Mean 0.75, sample variance (3 * 0.25**2 + 0.75**2) / 3 = 0.25, so the error is sqrt(0.25 / 4).
+    assert mean_se([1, 0, 1, 1]) == pytest.approx(0.25)
+
+
+def test_clustered_se_by_hand_and_by_the_triple_sum():
+    # Deviations 0.5, 0.5, -0.5, -0.5. Equation 1 gives (1/3) / 4 = 1/12. Each cluster's
+    # cross products of distinct questions sum to 2 * 0.25, so the extra term is 1.0 / 16.
+    assert clustered_se([1, 1, 0, 0], ["a", "a", "b", "b"]) == pytest.approx(math.sqrt(1 / 12 + 1 / 16))
+    rng = random.Random(4)
+    scores = [rng.random() for _ in range(40)]
+    labels = [rng.choice("pqrs") for _ in range(40)]
+    m = sum(scores) / 40
+    triple = sum((scores[i] - m) * (scores[j] - m) for i in range(40) for j in range(40)
+                 if i != j and labels[i] == labels[j])
+    assert clustered_se(scores, labels) == pytest.approx(math.sqrt(mean_se(scores) ** 2 + triple / 40 ** 2))
+    # One question per cluster leaves no cross products.
+    assert clustered_se(scores, list(range(40))) == pytest.approx(mean_se(scores))
+
+
+def test_paired_difference_by_hand_and_by_the_correlation_form():
+    r = paired_difference([1, 1, 0, 1], [1, 0, 0, 0])
+    # Differences 0, 1, 0, 1: mean 0.5, sample variance 1/3, error sqrt(1/12).
+    assert (r.n, r.difference, r.mean_a, r.mean_b) == (4, 0.5, 0.75, 0.25)
+    assert r.se == pytest.approx(math.sqrt(1 / 12))
+    assert (r.low, r.high) == pytest.approx((0.5 - 1.959964 * r.se, 0.5 + 1.959964 * r.se), rel=1e-6)
+    rng = np.random.default_rng(5)
+    a = rng.integers(0, 2, 500)
+    b = np.where(rng.random(500) < 0.7, a, rng.integers(0, 2, 500))
+    p = paired_difference(a, b)
+    sa, sb = mean_se(a), mean_se(b)
+    assert p.se == pytest.approx(math.sqrt(sa ** 2 + sb ** 2 - 2 * sa * sb * p.correlation))  # Miller section 4.2
+    assert p.se < math.sqrt(sa ** 2 + sb ** 2)  # positively correlated models gain from pairing
+
+
+def test_paired_clustered_follows_equation_8():
+    a, b = [1, 0, 1, 1, 0, 1], [0, 0, 1, 0, 0, 1]
+    d = np.subtract(a, b, dtype=float)
+    dev = d - d.mean()
+    # Clusters {0, 1, 2} and {3, 4, 5}: the sum over all pairs in a cluster is the square of its summed deviations.
+    want = math.sqrt(dev[:3].sum() ** 2 + dev[3:].sum() ** 2) / 6
+    assert paired_difference(a, b, clusters=[0, 0, 0, 1, 1, 1]).se == pytest.approx(want)
+    # With one question per cluster, equation 8 is equation 7 with 1/n in place of 1/(n - 1).
+    assert paired_difference(a, b, clusters=range(6)).se == pytest.approx(
+        paired_difference(a, b).se * math.sqrt(5 / 6))
+
+
+def test_two_sided_p():
+    assert two_sided_p(1.959964, 1.0) == pytest.approx(0.05, abs=1e-6)
+    assert two_sided_p(-1.959964, 1.0) == pytest.approx(0.05, abs=1e-6)
+    assert two_sided_p(0.0, 2.0) == 1.0
+
+
+def test_wilson_interval_matches_known_values():
+    # 5 of 10: centre 0.5, half width 1.96 sqrt(0.025 + 1.96**2 / 400) / (1 + 1.96**2 / 10).
+    assert wilson_interval(5, 10) == pytest.approx((0.2366, 0.7634), abs=1e-4)
+    low, high = wilson_interval(0, 10)
+    assert low == pytest.approx(0.0, abs=1e-12) and high == pytest.approx(0.2775, abs=1e-4)
+    with pytest.raises(ValueError):
+        wilson_interval(11, 10)
+
+
+def test_holm_steps_down_and_stops_at_the_first_failure():
+    # Sorted 0.01, 0.03, 0.04 against 0.05/3, 0.05/2, 0.05/1: the first passes, the second fails, so testing stops.
+    assert holm([0.01, 0.04, 0.03]) == [True, False, False]
+    assert holm([0.01, 0.02, 0.03]) == [True, True, True]
+    assert holm_adjusted([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
+    p = [0.001, 0.2, 0.012, 0.03]
+    assert holm(p) == [q < 0.05 for q in holm_adjusted(p)]
+
+
+def test_bootstrap_keeps_pairs_together_and_repeats_with_its_seed():
+    rng = np.random.default_rng(6)
+    y = rng.random(200) + 0.5
+    same = bootstrap_ratio_of_means(y, y, resamples=500)
+    assert (same.ratio, same.low, same.high) == pytest.approx((1.0, 1.0, 1.0))  # pairs drawn apart would not give 1
+    x = 0.6 * y + rng.normal(0, 0.05, 200)
+    r1 = bootstrap_ratio_of_means(x, y)
+    r2 = bootstrap_ratio_of_means(x, y)
+    assert r1 == r2 and (r1.resamples, r1.seed, r1.level) == (10_000, 3002, 0.95)
+    assert r1.low < r1.ratio < r1.high
+    assert r1.ratio == pytest.approx(x.mean() / y.mean())
+    wide = bootstrap_ratio_of_means(x, y, level=1 - 0.05 / 4)  # Holm's level for four heads
+    assert wide.low < r1.low and wide.high > r1.high
