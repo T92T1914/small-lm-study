@@ -11,13 +11,28 @@ rule, and the report counts them.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import sys
+import time
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 N = 13
+
+# Set in each worker process by init_worker.
+_GRAMS: set[str] = set()
+_VOCABULARY: set[str] = set()
+
+
+@lru_cache(maxsize=1)
+def _deletions() -> dict[int, None]:
+    """Every code point in Unicode categories P and S, mapped to None for str.translate."""
+    return {cp: None for cp in range(sys.maxunicode + 1) if unicodedata.category(chr(cp))[0] in "PS"}
 
 
 def words(text: str) -> list[str]:
@@ -25,14 +40,12 @@ def words(text: str) -> list[str]:
 
     GPT-3 defined a gram as "a lowercase, whitespace delimited word with no
     punctuation", so punctuation is removed inside a word, not treated as a
-    break, and a word made only of punctuation disappears.
+    break, and a word made only of punctuation disappears. No whitespace
+    character is in category P or S, so deleting them before the split gives
+    the same words as deleting them inside each word after it, at the speed
+    of str.translate.
     """
-    out = []
-    for w in text.lower().split():
-        w = "".join(c for c in w if unicodedata.category(c)[0] not in "PS")
-        if w:
-            out.append(w)
-    return out
+    return text.lower().translate(_deletions()).split()
 
 
 def ngrams(ws: list[str], n: int = N) -> Iterable[str]:
@@ -47,28 +60,56 @@ class OverlapIndex:
     grams: dict[str, set[tuple[str, int]]] = field(default_factory=lambda: defaultdict(set))
     sizes: dict[str, int] = field(default_factory=dict)
     short: dict[str, int] = field(default_factory=dict)
+    vocabulary: set[str] = field(default_factory=set)
 
     def add_set(self, name: str, items: list[str]) -> None:
+        if name in self.sizes:
+            raise ValueError(f"set {name!r} is already in the index")
         self.sizes[name] = len(items)
         self.short[name] = 0
         for i, item in enumerate(items):
             ws = words(item)
             if len(ws) < self.n:
                 self.short[name] += 1
+                continue
+            self.vocabulary.update(ws)
             for g in ngrams(ws, self.n):
                 self.grams[g].add((name, i))
+
+    def items_of(self, grams: Iterable[str]) -> set[tuple[str, int]]:
+        hits: set[tuple[str, int]] = set()
+        for g in grams:
+            hits |= self.grams.get(g, set())
+        return hits
+
+
+def matched_grams(documents: Iterable[str], grams: dict[str, Any] | set[str], vocabulary: set[str],
+                  n: int = N) -> set[str]:
+    """Every gram of `grams` that occurs in any document.
+
+    A gram can match only where n words in a row all belong to the
+    evaluation items' vocabulary, so a gram is built and looked up only at
+    the end of such a run. The answer is the same as looking up every gram.
+    """
+    found: set[str] = set()
+    for doc in documents:
+        ws = words(doc)
+        run = 0
+        for j, w in enumerate(ws):
+            if w in vocabulary:
+                run += 1
+                if run >= n:
+                    g = " ".join(ws[j - n + 1:j + 1])
+                    if g in grams:
+                        found.add(g)
+            else:
+                run = 0
+    return found
 
 
 def scan(documents: Iterable[str], index: OverlapIndex) -> set[tuple[str, int]]:
     """Return the (set, item) pairs that share a 13 gram with any document."""
-    hits: set[tuple[str, int]] = set()
-    grams = index.grams
-    for doc in documents:
-        for g in ngrams(words(doc), index.n):
-            found = grams.get(g)
-            if found:
-                hits |= found
-    return hits
+    return index.items_of(matched_grams(documents, index.grams, index.vocabulary, index.n))
 
 
 def shard_documents(paths: Iterable[Path]) -> Iterator[str]:
@@ -100,6 +141,64 @@ def shard_documents(paths: Iterable[Path]) -> Iterator[str]:
         yield enc.decode(held)
 
 
+def shard_part_documents(paths: list[Path], i: int) -> Iterator[str]:
+    """The documents that shard i owns, decoded, so shards can be scanned one at a time in any order.
+
+    Shard i owns every document that starts inside it. When shard i does not
+    open with the end of text token, its first piece belongs to the last
+    document of shard i-1, which reads it from here. Over all i the result
+    is the same as shard_documents over all paths.
+    """
+    import numpy as np
+    import tiktoken
+
+    from slm.data.shards import EOT, documents, load_tokens
+
+    enc = tiktoken.get_encoding("gpt2")
+    tokens = load_tokens(Path(paths[i]))
+    docs = list(documents(tokens))
+    if i > 0 and tokens.size and tokens[0] != EOT:
+        docs.pop(0)
+    if i + 1 < len(paths) and docs:
+        following = load_tokens(Path(paths[i + 1]))
+        if following.size and following[0] != EOT:
+            ends = np.flatnonzero(following == EOT)
+            if ends.size == 0:
+                raise ValueError(f"{paths[i + 1]} holds no document start, so a document spans three shards")
+            docs[-1] = np.concatenate([np.asarray(docs[-1], dtype=np.int64),
+                                       np.asarray(following[:ends[0]], dtype=np.int64)])
+    for doc in docs:
+        yield enc.decode(doc.tolist())
+
+
+def _join(*fields: Any) -> str:
+    parts: list[str] = []
+    for f in fields:
+        if isinstance(f, (list, tuple)):
+            parts.extend(str(x) for x in f)
+        else:
+            parts.append(str(f))
+    return "\n".join(parts)
+
+
+# The text of one evaluation item: every field a scorer shows the model or
+# scores, joined by line breaks. The answer choices count, since a page that
+# holds a question with its choices is the contamination that matters.
+ITEM_TEXT: dict[str, Callable[[dict[str, Any]], str]] = {
+    "hellaswag": lambda r: _join(r["ctx"], r["endings"]),
+    "lambada_openai": lambda r: r["text"],
+    "piqa": lambda r: _join(r["goal"], r["sol1"], r["sol2"]),
+    "arc_easy": lambda r: _join(r["question"], r["choices"]["text"]),
+    "arc_challenge": lambda r: _join(r["question"], r["choices"]["text"]),
+    "sciq": lambda r: _join(r["support"], r["question"], r["distractor1"], r["distractor2"],
+                            r["distractor3"], r["correct_answer"]),
+    "mmlu": lambda r: _join(r["question"], r["choices"]),
+    "winogrande": lambda r: _join(r["sentence"], r["option1"], r["option2"]),
+    "gsm8k_test": lambda r: _join(r["question"], r["answer"]),
+    "gsm8k_train": lambda r: _join(r["question"], r["answer"]),
+}
+
+
 def report(index: OverlapIndex, hits: set[tuple[str, int]]) -> dict[str, dict[str, float | int]]:
     per_set: dict[str, set[int]] = defaultdict(set)
     for name, i in hits:
@@ -113,3 +212,47 @@ def report(index: OverlapIndex, hits: set[tuple[str, int]]) -> dict[str, dict[st
         }
         for name, size in index.sizes.items()
     }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _below_normal_priority() -> None:
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+    else:
+        os.nice(10)
+
+
+def init_worker(grams: list[str], vocabulary: list[str]) -> None:
+    global _GRAMS, _VOCABULARY
+    _below_normal_priority()
+    _GRAMS, _VOCABULARY = set(grams), set(vocabulary)
+
+
+def scan_shard(paths: list[str], i: int, expected_sha256: str) -> dict[str, Any]:
+    """Scan the documents that shard i owns and return its part record."""
+    path = Path(paths[i])
+    digest = sha256_file(path)
+    if digest != expected_sha256:
+        raise RuntimeError(f"{path.name} does not match its recorded hash")
+    counter = {"documents": 0}
+
+    def counted():
+        for doc in shard_part_documents([Path(p) for p in paths], i):
+            counter["documents"] += 1
+            yield doc
+
+    started = time.perf_counter()
+    found = matched_grams(counted(), _GRAMS, _VOCABULARY)
+    return {"shard": path.name, "bytes": path.stat().st_size, "sha256": digest,
+            "documents": counter["documents"], "seconds": round(time.perf_counter() - started, 1),
+            "grams": sorted(found)}
