@@ -284,3 +284,24 @@ def test_a_segment_trains_and_resumes_on_the_gpu(shards, tmp_path):
     again = Trainer(tiny_cfg(steps=4), shards, device="cuda")
     again.load(tmp_path / "c.pt")
     assert again.step == 4 and again.losses == t.losses and again.loader.state() == t.loader.state()
+
+
+def test_validation_loss_is_the_mean_over_the_first_tokens_in_order(shards):
+    from slm.train import validation_loss
+
+    t = Trainer(tiny_cfg(), shards, device="cpu")
+    got = validation_loss(t.model, shards[0], tokens=32 * 10, batch=4, device="cpu")
+    from slm.data.shards import load_tokens
+
+    data = torch.from_numpy(load_tokens(shards[0])[:321].astype(np.int64))
+    with torch.no_grad():
+        _, want = t.model(data[:-1].view(10, 32), data[1:].view(10, 32))
+    assert got == pytest.approx(want.item(), rel=1e-5)
+    assert t.model.training
+    seen = []
+    forward = t.model.forward
+    t.model.forward = lambda *a, **k: (seen.append(torch.is_grad_enabled()), forward(*a, **k))[1]
+    validation_loss(t.model, shards[0], tokens=32 * 4, batch=4, device="cpu")
+    assert seen == [False]  # no autograd graph is built during validation
+    with pytest.raises(ValueError, match="fewer than"):
+        validation_loss(t.model, shards[0], tokens=32 * 100, batch=4, device="cpu")

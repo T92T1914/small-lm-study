@@ -213,6 +213,30 @@ class Trainer:
         self.step, self.losses = state["step"], list(state["losses"])
 
 
+@torch.no_grad()
+@torch.no_grad()
+def validation_loss(model: GPT, path: Path, tokens: int, batch: int, device: str) -> float:
+    """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order, with no gradients kept."""
+    context = model.config.block_size
+    data = load_tokens(Path(path))
+    sequences = tokens // context
+    if sequences * context + 1 > data.size:
+        raise ValueError(f"{Path(path).name} holds fewer than {tokens} tokens")
+    was_training = model.training
+    model.eval()
+    total, count = 0.0, 0
+    for first in range(0, sequences, batch):
+        n = min(batch, sequences - first)
+        chunk = torch.from_numpy(data[first * context:(first + n) * context + 1].astype(np.int64)).to(device)
+        x, y = chunk[:-1].view(n, context), chunk[1:].view(n, context)
+        with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
+            _, loss = model(x, y)
+        total += loss.item() * n * context
+        count += n * context
+    model.train(was_training)
+    return total / count
+
+
 @dataclass
 class StopRule:
     """When a segment must end: out of time, input from the machine's user, or a blocking process."""
