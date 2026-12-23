@@ -20,7 +20,7 @@ For the main run, the reference points are a validation loss of about 3.29 after
 
 | Step | Work | Status |
 | --- | --- | --- |
-| 1 | Environment, the model checked against OpenAI GPT-2 124M reference logits, an overfit test, an environment record in every results file, CPU tests in CI | In progress. The locked environment, CPU tests in CI and the model checked against OpenAI GPT-2 124M logits ([model correctness](docs/model-correctness.md)) exist |
+| 1 | Environment, the model checked against OpenAI GPT-2 124M reference logits, an overfit test, an environment record in every results file, CPU tests in CI | Done. The locked environment, CPU tests in CI, the model checked against OpenAI GPT-2 124M logits ([model correctness](docs/model-correctness.md)) and the [environment record](docs/environment-record.md) exist |
 | 2 | Protocol committed before any training result, with a cap on test set scorings | Not started |
 | 3 | FineWeb and FineWeb-Edu as GPT-2 tokens, evaluation set hashes, the 13 gram scan, a data card for each dataset | Not started |
 | 4 | Performance model with committed throughput predictions, and a training runner that stops at a checkpoint and resumes | Not started |
