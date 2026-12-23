@@ -27,6 +27,26 @@ The license column gives what each dataset card on the Hub states. Where a card 
 
 On December 23, 2026 all ten splits, 14,982,561 bytes in all, downloaded and verified in under a minute.
 
+## Contamination scan
+
+The 13 gram scan of chapter 7 ran on December 23, 2026 at `bc0982c` on native Windows and is recorded in `results/contamination-2026-12-23.json`. It read all 103 FineWeb training shards (14,730,235 documents) and all 25 FineWeb-Edu training shards (2,424,659 documents), each checked against its committed hash first, and marked an item as overlapping when any of its word 13 grams occurs in a training document. Each cell gives the overlapping items and their share of the set.
+
+| Set | Items | Shorter than 13 words | FineWeb | FineWeb-Edu |
+| --- | --- | --- | --- | --- |
+| HellaSwag | 10,042 | 0 | 113 (1.13%) | 33 (0.33%) |
+| LAMBADA | 5,153 | 0 | 15 (0.29%) | 0 (0.00%) |
+| PIQA | 1,838 | 153 | 20 (1.09%) | 2 (0.11%) |
+| ARC-Easy | 2,376 | 82 | 7 (0.29%) | 24 (1.01%) |
+| ARC-Challenge | 1,172 | 19 | 3 (0.26%) | 3 (0.26%) |
+| SciQ | 1,000 | 11 | 43 (4.30%) | 90 (9.00%), flagged |
+| MMLU | 14,042 | 300 | 298 (2.12%) | 354 (2.52%) |
+| WinoGrande | 1,267 | 0 | 0 (0.00%) | 0 (0.00%) |
+| GSM8K test | 1,319 | 0 | 0 (0.00%) | 0 (0.00%) |
+
+SciQ is flagged for the FineWeb-Edu arm: 90 of its 1,000 test questions share a 13 gram with the FineWeb-Edu shards, above the 5% line of chapter 7. Its score on the 910 clean questions will be reported beside the score on all 1,000 for every model trained on FineWeb-Edu. No other set passes 5% in either corpus. The next highest shares are SciQ at 4.30% in FineWeb and MMLU at 2.52% in FineWeb-Edu. The GSM8K training set shares a 13 gram with 6 of the 1,319 test questions (0.45%) and with no item of any other set.
+
+An item shorter than 13 words cannot overlap, so the scan cannot flag the short items counted above, most of them PIQA and MMLU questions.
+
 ## Limits
 
-The harness reads some of these sets through its own preprocessing, so an item as scored can differ from the row as stored, for example HellaSwag's cleanup of bracketed tags. The hashes pin the stored rows, not the harness's version of them. The synthetic arithmetic sets are generated from seeds in `PROTOCOL.md` and have no download, so they are not listed here. The 13 gram scan of the training shards against these sets runs in the contamination step, and its result is not yet recorded.
+The harness reads some of these sets through its own preprocessing, so an item as scored can differ from the row as stored, for example HellaSwag's cleanup of bracketed tags. The hashes pin the stored rows, not the harness's version of them. The synthetic arithmetic sets are generated from seeds in `PROTOCOL.md` and have no download, so they are not listed here. String matching after lowercasing and deleting punctuation misses paraphrased items (Yang and colleagues, 2023, arXiv 2311.04850), so the overlap shares above are lower bounds. The synthetic arithmetic sets are scanned when they are generated.
