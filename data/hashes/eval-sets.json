@@ -1,0 +1,142 @@
+{
+  "hellaswag": {
+    "repository": "Rowan/hellaswag",
+    "config": "default",
+    "split": "validation",
+    "parquet_commit": "382ffb520660cc2ba98092cd8aa07cafc9c47f6d",
+    "rows": 10042,
+    "files": [
+      {
+        "path": "default/validation/0000.parquet",
+        "bytes": 6315951,
+        "sha256": "899813071e1e95efafec90f856e1987d2150fa4d020fc005df6962c259f660cd"
+      }
+    ]
+  },
+  "lambada_openai": {
+    "repository": "EleutherAI/lambada_openai",
+    "config": "default",
+    "split": "test",
+    "parquet_commit": "fbb69b0a7114b27e902939b0e515db7b8be5737d",
+    "rows": 5153,
+    "files": [
+      {
+        "path": "default/test/0000.parquet",
+        "bytes": 1157764,
+        "sha256": "99d8a9e54cda761c6340ddd4fa6feda7f846ffb0e716afa52968dea75495eea7"
+      }
+    ]
+  },
+  "piqa": {
+    "repository": "baber/piqa",
+    "config": "default",
+    "split": "validation",
+    "parquet_commit": "3996a4ce88dbf8f1447973117bc6a38b2c5ef1d4",
+    "rows": 1838,
+    "files": [
+      {
+        "path": "default/validation/0000.parquet",
+        "bytes": 299694,
+        "sha256": "2b17ee1215b1ceb2ddabf4c90a05c5a8b833bef9d207960f57d111c43a2080f3"
+      }
+    ]
+  },
+  "arc_easy": {
+    "repository": "allenai/ai2_arc",
+    "config": "ARC-Easy",
+    "split": "test",
+    "parquet_commit": "5a61ed188b8810abf32686fa83eb93787cbc5f25",
+    "rows": 2376,
+    "files": [
+      {
+        "path": "ARC-Easy/test/0000.parquet",
+        "bytes": 346257,
+        "sha256": "4160597d618ae851c7eb04e281574f3f654776216ac6b6641588d64527b47177"
+      }
+    ]
+  },
+  "arc_challenge": {
+    "repository": "allenai/ai2_arc",
+    "config": "ARC-Challenge",
+    "split": "test",
+    "parquet_commit": "5a61ed188b8810abf32686fa83eb93787cbc5f25",
+    "rows": 1172,
+    "files": [
+      {
+        "path": "ARC-Challenge/test/0000.parquet",
+        "bytes": 203808,
+        "sha256": "62f03257e737aed263f55c6abf87c7bb0028a44a6bdd2a26eb1279eb42c1d1e9"
+      }
+    ]
+  },
+  "sciq": {
+    "repository": "allenai/sciq",
+    "config": "default",
+    "split": "test",
+    "parquet_commit": "fe5e87d205330055013e07e9d40377da385c6dc1",
+    "rows": 1000,
+    "files": [
+      {
+        "path": "default/test/0000.parquet",
+        "bytes": 342808,
+        "sha256": "3a719356a29b127fc54ef3c7f51a034db4bd105d5717215e8c85d2aa58d60667"
+      }
+    ]
+  },
+  "mmlu": {
+    "repository": "cais/mmlu",
+    "config": "all",
+    "split": "test",
+    "parquet_commit": "d183e18c31b6d5563d00fb87257819c64e76b985",
+    "rows": 14042,
+    "files": [
+      {
+        "path": "all/test/0000.parquet",
+        "bytes": 3504718,
+        "sha256": "74a41822ce7d3def56e1682f958469c04642a5336a5ce912fa375fdb90fb25d7"
+      }
+    ]
+  },
+  "winogrande": {
+    "repository": "allenai/winogrande",
+    "config": "winogrande_xl",
+    "split": "validation",
+    "parquet_commit": "546d5aa0e42fc0fa9ad2c13260322ec969e083ee",
+    "rows": 1267,
+    "files": [
+      {
+        "path": "winogrande_xl/validation/0000.parquet",
+        "bytes": 85928,
+        "sha256": "f9d914d1818c0aba98cabdf8af2bc4bd943c462b9c5e7062647e05c2ce3315d1"
+      }
+    ]
+  },
+  "gsm8k_test": {
+    "repository": "openai/gsm8k",
+    "config": "main",
+    "split": "test",
+    "parquet_commit": "a05f38c23a0e9ab0b71de8a2b4947e20f74f68f7",
+    "rows": 1319,
+    "files": [
+      {
+        "path": "main/test/0000.parquet",
+        "bytes": 419088,
+        "sha256": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59"
+      }
+    ]
+  },
+  "gsm8k_train": {
+    "repository": "openai/gsm8k",
+    "config": "main",
+    "split": "train",
+    "parquet_commit": "a05f38c23a0e9ab0b71de8a2b4947e20f74f68f7",
+    "rows": 7473,
+    "files": [
+      {
+        "path": "main/train/0000.parquet",
+        "bytes": 2306545,
+        "sha256": "ea82612ea9582142387730c793eb67d3b12849002bc0b7fa6f8efafa7351419d"
+      }
+    ]
+  }
+}
