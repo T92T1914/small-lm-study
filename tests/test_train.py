@@ -304,6 +304,13 @@ def test_validation_loss_is_the_mean_over_the_first_tokens_in_order(shards):
     t.model.forward = lambda *a, **k: (seen.append(torch.is_grad_enabled()), forward(*a, **k))[1]
     validation_loss(t.model, shards[0], tokens=32 * 4, batch=4, device="cpu")
     assert seen == [False]  # no autograd graph is built during validation
+
+    # A count that is not a multiple of the context scores the rest as one shorter sequence.
+    got = validation_loss(t.model, shards[0], tokens=32 * 10 + 5, batch=4, device="cpu")
+    data = torch.from_numpy(load_tokens(shards[0])[:326].astype(np.int64))
+    with torch.no_grad():
+        _, tail = t.model(data[320:325].view(1, 5), data[321:326].view(1, 5))
+    assert got == pytest.approx((want.item() * 320 + tail.item() * 5) / 325, rel=1e-5)
     with pytest.raises(ValueError, match="fewer than"):
         validation_loss(t.model, shards[0], tokens=32 * 100, batch=4, device="cpu")
 
@@ -363,7 +370,7 @@ def test_a_run_records_validation_weights_and_segments_and_writes_its_results(lo
     h = second.history
     assert [v["step"] for v in h["validation"]] == [0, 50, 100]
     assert all(v["tokens"] == 256 and np.isfinite(v["loss"]) for v in h["validation"])
-    assert h["final_validation"]["tokens"] == (2_000 - 1) // 32 * 32
+    assert h["final_validation"]["tokens"] == 1_999  # every token of the shard but the first is a target
     assert len(h["step_seconds"]) == steps
     assert [(s["start_step"], s["end_step"], s["reason"]) for s in h["segments"]] == [
         (0, 60, "planned stop"), (60, 130, "finished")]
@@ -376,8 +383,15 @@ def test_a_run_records_validation_weights_and_segments_and_writes_its_results(lo
         saved = torch.load(path, weights_only=False)
         assert saved["step"] == w["step"]
         assert all(v.dtype == torch.bfloat16 for v in saved["model"].values())
+        assert "lm_head.weight" not in saved["model"]  # tied to wte.weight and stored once
     last = torch.load(tmp_path / "weights" / "step_000130.pt", weights_only=False)["model"]
-    assert all(torch.equal(last[k], v.to(torch.bfloat16)) for k, v in second.model.state_dict().items())
+    assert all(torch.equal(last[k], v.to(torch.bfloat16)) for k, v in second.model.state_dict().items()
+               if k != "lm_head.weight")
+
+    # A segment that would record something else than the run began with is refused.
+    other = Trainer(tiny_cfg(steps), shards, device="cpu")
+    with pytest.raises(ValueError, match="the run began with"):
+        run_segment(other, ckpt, StopAt(other, -1), log=lambda s: None, records=RunRecords(val_shard=val))
 
     # The results file comes from the checkpoint alone, passes the schema and is never overwritten.
     payload, env = run_results(ckpt)
@@ -396,3 +410,40 @@ def test_weight_steps_follow_the_protocol_schedule():
     assert mod.weight_steps(18_865) == frozenset(induction_checkpoint_steps())
     assert len(mod.weight_steps(18_865)) == 82
     assert mod.weight_steps(120) == {0, 50, 100, 120}
+
+
+def test_the_script_writes_the_results_file_when_the_run_finishes(long_shards, tmp_path, monkeypatch, capsys):
+    import json
+
+    from slm.envrecord import validate_results
+
+    shards, val = long_shards
+    mod = load_script()
+    monkeypatch.setattr(mod, "RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setitem(mod.SIZES, "S1", TINY)
+    monkeypatch.setattr(mod, "TrainConfig", lambda **kw: TrainConfig(**kw, batch_tokens=4 * 32 * 2, micro_batch=4))
+    records = mod.RunRecords
+    monkeypatch.setattr(mod, "RunRecords", lambda **kw: records(**kw, val_tokens=256))  # the tiny shard holds 2,000
+    args = ["--size", "S1", "--steps", "3", "--shards", *map(str, shards), "--checkpoint", str(tmp_path / "c.pt"),
+            "--idle-minutes", "0", "--val-shard", str(val), "--weights-dir", str(tmp_path / "w"),
+            "--results-name", "tiny"]
+    assert mod.main(args) == mod.FINISHED
+    doc = json.loads((tmp_path / "results" / "tiny.json").read_text(encoding="utf-8"))
+    assert validate_results(doc) == []
+    assert doc["steps"] == 3 and doc["final_validation"]["tokens"] == 1_999
+    assert [w["step"] for w in doc["weights"]] == [0, 3]
+    written = (tmp_path / "results" / "tiny.json").read_bytes()
+    assert mod.main(args) == mod.FINISHED  # the finished run writes nothing again
+    assert "already finished at step 3" in capsys.readouterr().out
+    assert (tmp_path / "results" / "tiny.json").read_bytes() == written
+
+
+def test_results_need_the_final_validation(long_shards, tmp_path):
+    from slm.envrecord import environment_record
+    from slm.train import run_results
+
+    shards, _ = long_shards
+    t = Trainer(tiny_cfg(2), shards, device="cpu")
+    run_segment(t, tmp_path / "c.pt", StopAt(t, -1), log=lambda s: None, environment=environment_record())
+    with pytest.raises(ValueError, match="no final validation"):
+        run_results(tmp_path / "c.pt")

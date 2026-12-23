@@ -226,23 +226,30 @@ class Trainer:
 @torch.no_grad()
 @torch.no_grad()
 def validation_loss(model: GPT, path: Path, tokens: int, batch: int, device: str) -> float:
-    """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order, with no gradients kept."""
+    """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order, with no gradients kept.
+
+    The predictions come in sequences of the context length. When `tokens`
+    is not a multiple of it, the rest is scored as one shorter sequence.
+    """
     context = model.config.block_size
     data = load_tokens(Path(path))
-    sequences = tokens // context
-    if sequences * context + 1 > data.size:
+    if tokens + 1 > data.size:
         raise ValueError(f"{Path(path).name} holds fewer than {tokens} tokens")
+    sequences, rest = divmod(tokens, context)
     was_training = model.training
     model.eval()
     total, count = 0.0, 0
-    for first in range(0, sequences, batch):
-        n = min(batch, sequences - first)
-        chunk = torch.from_numpy(data[first * context:(first + n) * context + 1].astype(np.int64)).to(device)
-        x, y = chunk[:-1].view(n, context), chunk[1:].view(n, context)
+    pieces = [(first, min(batch, sequences - first), context) for first in range(0, sequences, batch)]
+    if rest:
+        pieces.append((sequences, 1, rest))
+    for first, n, length in pieces:
+        start = first * context
+        chunk = torch.from_numpy(data[start:start + n * length + 1].astype(np.int64)).to(device)
+        x, y = chunk[:-1].view(n, length), chunk[1:].view(n, length)
         with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
             _, loss = model(x, y)
-        total += loss.item() * n * context
-        count += n * context
+        total += loss.item() * n * length
+        count += n * length
     model.train(was_training)
     return total / count
 
@@ -313,8 +320,8 @@ VALIDATION_TOKENS = 10_485_760
 class RunRecords:
     """What a run records besides its checkpoint: validation losses and weight files for the induction study.
 
-    `final_tokens` of None means the whole validation shard, every full
-    sequence of the context length it holds.
+    `final_tokens` of None means the whole validation shard, every token
+    but the first as a target.
     """
 
     val_shard: Path | None = None
@@ -325,8 +332,9 @@ class RunRecords:
     weight_steps: frozenset[int] = frozenset()
 
 
-def whole_shard_tokens(path: Path, context: int) -> int:
-    return (load_tokens(Path(path)).size - 1) // context * context
+def whole_shard_tokens(path: Path) -> int:
+    """Every prediction a shard allows: each token but the first is a target once."""
+    return load_tokens(Path(path)).size - 1
 
 
 def sha256_file(path: Path) -> str:
@@ -341,11 +349,23 @@ def save_weights(trainer: Trainer, path: Path) -> str:
     """Write the model's weights in bfloat16 under a temporary name, rename it, and return its SHA-256."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    weights = {k: v.detach().to("cpu", torch.bfloat16) for k, v in trainer.model.state_dict().items()}
+    # lm_head.weight is tied to wte.weight, so it is stored once, as from_gpt2_state_dict expects.
+    weights = {k: v.detach().to("cpu", torch.bfloat16) for k, v in trainer.model.state_dict().items()
+               if k != "lm_head.weight"}
     tmp = path.with_suffix(path.suffix + ".part")
     torch.save({"step": trainer.step, "config": asdict(trainer.cfg), "model": weights}, tmp)
     os.replace(tmp, path)
     return sha256_file(path)
+
+
+def record_settings(records: RunRecords) -> dict[str, Any]:
+    """What a run promised to record, kept in its checkpoint so a later segment cannot change it."""
+    shard = None
+    if records.val_shard is not None:
+        shard = {"name": Path(records.val_shard).name, "sha256": sha256_file(Path(records.val_shard))}
+    return {"val_shard": shard, "val_every": records.val_every, "val_tokens": records.val_tokens,
+            "final_tokens": records.final_tokens, "weights": records.weights_dir is not None,
+            "weight_steps": sorted(records.weight_steps)}
 
 
 def _record(trainer: Trainer, records: RunRecords, log: Callable[[str], None]) -> None:
@@ -365,6 +385,11 @@ def _record(trainer: Trainer, records: RunRecords, log: Callable[[str], None]) -
         history["weights"].append({"step": step, "file": path.name, "sha256": save_weights(trainer, path)})
 
 
+def _sync(device: str) -> None:
+    if device == "cuda":
+        torch.cuda.synchronize()
+
+
 def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callable[[str], None] = print,
                 records: RunRecords | None = None, environment: dict[str, Any] | None = None) -> str:
     """Train until the last step or a stop, take the records due on the way, then save. Returns why the segment ended."""
@@ -372,6 +397,10 @@ def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callabl
     if Path(checkpoint).exists():
         trainer.load(checkpoint)
         log(f"resumed at step {trainer.step}")
+    settings = record_settings(records)
+    promised = trainer.history.setdefault("records", settings)
+    if promised != settings:
+        raise ValueError(f"this segment would record {settings}, the run began with {promised}")
     segment = {"environment": environment, "start_step": trainer.step}
     started = time.perf_counter()
     if trainer.device == "cuda":
@@ -379,8 +408,10 @@ def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callabl
     _record(trainer, records, log)
     why = "finished"
     while trainer.step < trainer.cfg.total_steps:
+        _sync(trainer.device)
         t0 = time.perf_counter()
-        loss = trainer.train_step()  # ends with loss.item(), so the step's work is done when it returns
+        loss = trainer.train_step()
+        _sync(trainer.device)  # the optimizer step is queued after the last loss.item()
         trainer.history["step_seconds"].append(time.perf_counter() - t0)
         log(f"step {trainer.step} loss {loss:.4f}")
         _record(trainer, records, log)
@@ -389,8 +420,7 @@ def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callabl
             why = reason
             break
     if why == "finished" and records.val_shard is not None and trainer.history["final_validation"] is None:
-        context = trainer.cfg.model.block_size
-        tokens = records.final_tokens or whole_shard_tokens(records.val_shard, context)
+        tokens = records.final_tokens or whole_shard_tokens(records.val_shard)
         loss = validation_loss(trainer.model, records.val_shard, tokens, trainer.cfg.micro_batch, trainer.device)
         trainer.history["final_validation"] = {"step": trainer.step, "loss": loss, "tokens": tokens,
                                                "shard": Path(records.val_shard).name}
@@ -418,9 +448,17 @@ def run_results(checkpoint: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     del state
     if step < cfg["total_steps"] or not history["segments"]:
         raise ValueError("the run has not finished")
-    environment = history["segments"][-1]["environment"]
-    if environment is None:
+    if history["final_validation"] is None:
+        raise ValueError("the run has no final validation loss")
+    saved = sorted(w["step"] for w in history["weights"])
+    if history["records"]["weights"] and saved != history["records"]["weight_steps"]:
+        raise ValueError(f"weights were saved at {saved}, not at the run's schedule")
+    environment = dict(history["segments"][-1]["environment"] or {})
+    if not environment:
         raise ValueError("the run's last segment has no environment record")
+    peaks = [s["environment"]["peak_memory_bytes"] for s in history["segments"]
+             if s["environment"] and s["environment"].get("peak_memory_bytes") is not None]
+    environment["peak_memory_bytes"] = max(peaks) if peaks else environment.get("peak_memory_bytes")
     seconds = history["step_seconds"]
     payload = {
         "kind": "training_run",

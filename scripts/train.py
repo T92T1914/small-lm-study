@@ -16,7 +16,8 @@ it did not start, and 1 when an error ended it, with the error printed.
 
 With `--val-shard` the run logs the validation loss over the shard's first
 10,485,760 tokens every 250 steps, from step 0, and at its last step the loss
-over the whole shard. With `--weights-dir` it saves bfloat16 weights at every
+over the whole shard, every token but the first as a target. A resumed
+segment must ask for the same records as the run's first one. With `--weights-dir` it saves bfloat16 weights at every
 step of the protocol's induction schedule that the run reaches, and at its
 last step. Each segment takes an environment record when it starts. When the
 run finishes, the script writes `results/<name>.json` from the checkpoint's
@@ -107,10 +108,10 @@ def write_run_results(checkpoint: Path, name: str, log) -> None:
         return
     try:
         payload, environment = run_results(checkpoint)
+        path = write_results(name, payload, environment=environment, results_dir=RESULTS_DIR)
     except ValueError as exc:
         log(f"no results file: {exc}")
         return
-    path = write_results(name, payload, environment=environment, results_dir=RESULTS_DIR)
     log(f"results written to {path}")
 
 
