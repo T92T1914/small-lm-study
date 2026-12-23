@@ -388,7 +388,7 @@ def test_a_run_records_validation_weights_and_segments_and_writes_its_results(lo
     assert all(torch.equal(last[k], v.to(torch.bfloat16)) for k, v in second.model.state_dict().items()
                if k != "lm_head.weight")
 
-    # A segment that would record something else than the run began with is refused.
+    # A segment that would record something other than the run began with is refused.
     other = Trainer(tiny_cfg(steps), shards, device="cpu")
     with pytest.raises(ValueError, match="the run began with"):
         run_segment(other, ckpt, StopAt(other, -1), log=lambda s: None, records=RunRecords(val_shard=val))
@@ -447,3 +447,11 @@ def test_results_need_the_final_validation(long_shards, tmp_path):
     run_segment(t, tmp_path / "c.pt", StopAt(t, -1), log=lambda s: None, environment=environment_record())
     with pytest.raises(ValueError, match="no final validation"):
         run_results(tmp_path / "c.pt")
+
+    # A finished checkpoint from before the record settings were kept raises ValueError, which the script logs.
+    state = torch.load(tmp_path / "c.pt", weights_only=False)
+    state["history"]["final_validation"] = {"step": 2, "loss": 1.0, "tokens": 10, "shard": "v.bin"}
+    del state["history"]["records"]
+    torch.save(state, tmp_path / "old.pt")
+    with pytest.raises(ValueError, match="promised to record"):
+        run_results(tmp_path / "old.pt")

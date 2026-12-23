@@ -224,7 +224,6 @@ class Trainer:
 
 
 @torch.no_grad()
-@torch.no_grad()
 def validation_loss(model: GPT, path: Path, tokens: int, batch: int, device: str) -> float:
     """Mean cross entropy per token over the first `tokens` predictions of a shard, read in order, with no gradients kept.
 
@@ -349,7 +348,7 @@ def save_weights(trainer: Trainer, path: Path) -> str:
     """Write the model's weights in bfloat16 under a temporary name, rename it, and return its SHA-256."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # lm_head.weight is tied to wte.weight, so it is stored once, as from_gpt2_state_dict expects.
+    # lm_head.weight is tied to wte.weight, so it is stored once. Load with load_state_dict(strict=False).
     weights = {k: v.detach().to("cpu", torch.bfloat16) for k, v in trainer.model.state_dict().items()
                if k != "lm_head.weight"}
     tmp = path.with_suffix(path.suffix + ".part")
@@ -451,7 +450,10 @@ def run_results(checkpoint: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     if history["final_validation"] is None:
         raise ValueError("the run has no final validation loss")
     saved = sorted(w["step"] for w in history["weights"])
-    if history["records"]["weights"] and saved != history["records"]["weight_steps"]:
+    promised = history.get("records")
+    if promised is None:
+        raise ValueError("the checkpoint does not say what the run promised to record")
+    if promised["weights"] and saved != promised["weight_steps"]:
         raise ValueError(f"weights were saved at {saved}, not at the run's schedule")
     environment = dict(history["segments"][-1]["environment"] or {})
     if not environment:

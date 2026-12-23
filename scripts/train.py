@@ -16,10 +16,10 @@ it did not start, and 1 when an error ended it, with the error printed.
 
 With `--val-shard` the run logs the validation loss over the shard's first
 10,485,760 tokens every 250 steps, from step 0, and at its last step the loss
-over the whole shard, every token but the first as a target. A resumed
-segment must ask for the same records as the run's first one. With `--weights-dir` it saves bfloat16 weights at every
-step of the protocol's induction schedule that the run reaches, and at its
-last step. Each segment takes an environment record when it starts. When the
+over the whole shard, every token but the first as a target. With
+`--weights-dir` it saves bfloat16 weights at every step of the protocol's
+induction schedule that the run reaches, and at its last step. A resumed
+segment must ask for the same records as the run's first one. Each segment takes an environment record when it starts. When the
 run finishes, the script writes `results/<name>.json` from the checkpoint's
 history. A later start that finds the run finished and the results file
 missing writes it from the checkpoint without touching the card.
