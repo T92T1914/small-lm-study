@@ -1,3 +1,40 @@
-# small-lm-study
+# Small Language Model Study
 
-A 124M GPT-2 shaped model trained from scratch on one RTX 4090, used as the subject of measured studies in scaling, data, fine tuning, evaluation and interpretability.
+Small Language Model Study is a set of five measured experiments with one language model as their subject. The model will have the shape of GPT-2 124M, follow the training recipe of [llm.c](https://github.com/karpathy/llm.c) and be trained from scratch on 10 billion tokens of [FineWeb](https://huggingface.co/datasets/HuggingFaceFW/fineweb) on a single NVIDIA GeForce RTX 4090. The study asks what one consumer card can establish about scaling, training data, fine tuning, evaluation and interpretability when every reported number is recomputed from logged samples and stated with its uncertainty.
+
+As of December 2026 the repository holds no code and no results. The study protocol will be committed before any training result, so that no hypothesis, metric, benchmark or seed list is chosen after a result has been seen.
+
+## Planned measurements
+
+1. Scaling prediction. A sweep of smaller models is fitted, and the predicted final loss of the main run is committed before the main run starts. The measured loss is reported against the prediction, a miss included.
+2. Data ablation. FineWeb and [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) are compared at 124M parameters and 2.5 billion tokens each, question by question with paired differences.
+3. Fine tuning. Full fine tuning is compared with LoRA at three ranks under equal tuning budgets and at least three seeds each, on synthetic arithmetic for this model and on GSM8K for SmolLM2-360M. Gain on the target task and forgetting elsewhere are both reported.
+4. Evaluation. This model, OpenAI GPT-2 124M, Pythia-160M and SmolLM2-135M are scored under one pinned configuration of the EleutherAI [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness), with question counts, chance levels, standard errors and paired intervals. A 13 gram overlap report checks the training data against every evaluation set.
+5. Induction heads. Induction scores are computed for every attention head across the main run's checkpoints and aligned with the loss curve, and a causal patching experiment runs on a two layer attention only model.
+
+A separate chapter predicts training throughput from a performance model, built from floating point operations per token and a measured matrix multiply ceiling, and then measures it.
+
+For the main run, the reference points are a validation loss of about 3.29 after 10 billion tokens reported by llm.c ([discussion 481](https://github.com/karpathy/llm.c/discussions/481)) and the HellaSwag accuracy of OpenAI GPT-2 124M scored under the same harness configuration as this model.
+
+## Status
+
+| Step | Work | Status |
+| --- | --- | --- |
+| 1 | Environment, the model checked against OpenAI GPT-2 124M reference logits, an overfit test, an environment record in every results file, CPU tests in CI | Not started |
+| 2 | Protocol committed before any training result, with a cap on test set scorings | Not started |
+| 3 | FineWeb and FineWeb-Edu as GPT-2 tokens, evaluation set hashes, the 13 gram scan, a data card for each dataset | Not started |
+| 4 | Performance model with committed throughput predictions, and a training runner that stops at a checkpoint and resumes | Not started |
+| 5 | Scaling sweep and seed replicas | Not started |
+| 6 | Main run of 10 billion tokens and the FineWeb-Edu arm | Not started |
+| 7 | Evaluation against the three public baselines and the contamination report | Not started |
+| 8 | Fine tuning | Not started |
+| 9 | Induction head study | Not started |
+| 10 | Model card, figures and reproduction commands | Not started |
+
+## Hardware
+
+Training and evaluation will run on one NVIDIA GeForce RTX 4090 with 24 GB of memory under Windows 11, and every results file will record whether a run used native Windows or WSL2. The machine is shared, so long runs will execute in segments. The planned runner saves the full optimizer, random number generator and data position state at each checkpoint, and the next segment resumes from it.
+
+## License
+
+No license has been chosen yet, so default copyright applies. Whether trained weights will be published has not been decided, and until it is, no weights are kept in this repository. Once the training code exists, this README will give the commands that rebuild them.
