@@ -224,6 +224,36 @@ def test_the_script_refuses_too_little_data_and_too_long_a_segment(tmp_path, big
     assert mod.shard_paths([big_shard.parent]) == [big_shard]
 
 
+def test_a_finished_checkpoint_exits_at_once_and_leaves_the_lock_alone(tmp_path, big_shard, monkeypatch, capsys):
+    from dataclasses import asdict
+
+    mod = load_script()
+    cfg = mod.TrainConfig(model=mod.SIZES["S1"], total_steps=1, seed=0)
+    lock = tmp_path / "heavy.lock"
+    busy = f"busy other {datetime.now():%Y-%m-%d %H:%M} CST\n"
+    lock.write_text(busy, encoding="utf-8")
+    monkeypatch.setattr(mod, "in_console_session", lambda: True)
+    monkeypatch.setattr(mod, "idle_seconds", lambda: 0.0)  # the user is at the machine
+    args = ("--lock-file", str(lock), "--idle-minutes", "20")
+
+    # A checkpoint one step short of the end goes through every check and is refused by the lock.
+    torch.save({"config": asdict(cfg), "step": 0}, tmp_path / "c.pt")
+    assert run_script(mod, tmp_path, big_shard, *args) == mod.NOT_STARTED
+    assert "other holds the lock" in capsys.readouterr().out
+
+    # The same configuration at its last step returns 0 before any check.
+    torch.save({"config": asdict(cfg), "step": 1}, tmp_path / "c.pt")
+    assert run_script(mod, tmp_path, big_shard, *args) == mod.FINISHED
+    assert "already finished at step 1" in capsys.readouterr().out
+    assert lock.read_text(encoding="utf-8") == busy
+
+    # A finished checkpoint of another configuration is not taken for this one.
+    torch.save({"config": asdict(mod.TrainConfig(model=mod.SIZES["S1"], total_steps=1, seed=1)), "step": 1},
+               tmp_path / "c.pt")
+    assert run_script(mod, tmp_path, big_shard, *args) == mod.NOT_STARTED
+    assert lock.read_text(encoding="utf-8") == busy
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="the last input time is read only on Windows")
 def test_idle_time_reads_on_windows():
     idle = idle_seconds()

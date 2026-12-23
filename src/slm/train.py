@@ -245,6 +245,20 @@ class StopRule:
         return None
 
 
+def finished_step(checkpoint: Path, cfg: TrainConfig) -> int | None:
+    """The step a checkpoint holds when it is this configuration's last one, or None.
+
+    The file is memory mapped, so only its small entries are read and a
+    finished run's later starts cost a few milliseconds of disk.
+    """
+    if not Path(checkpoint).exists():
+        return None
+    state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=False)
+    if state.get("config") != asdict(cfg) or state.get("step", 0) < cfg.total_steps:
+        return None
+    return int(state["step"])
+
+
 def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callable[[str], None] = print) -> str:
     """Train until the last step or a stop, then save. Returns why the segment ended."""
     if Path(checkpoint).exists():
