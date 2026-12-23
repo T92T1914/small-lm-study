@@ -217,7 +217,9 @@ def test_dirty_check_ignores_the_ledger_and_nothing_else(tmp_path):
     (tmp_path / "ledger" / "test-scorings.jsonl").write_text("", encoding="utf-8")
     (tmp_path / "PROTOCOL.md").write_text("protocol\n", encoding="utf-8")
     git("add", "-A")
-    git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "Add a protocol and an empty ledger")
+    # A throwaway repository in a temporary folder, so a placeholder identity is enough.
+    git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-q", "-m", "Add a protocol and an empty ledger")
     assert git_revision(tmp_path)[1] is False
     (tmp_path / "ledger" / "test-scorings.jsonl").write_text("{}\n", encoding="utf-8")
     assert git_revision(tmp_path)[1] is False
