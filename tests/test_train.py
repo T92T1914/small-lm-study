@@ -1,0 +1,241 @@
+import importlib.util
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from slm.data.shards import write_shard
+from slm.machine import append_lock, idle_seconds, lock_blocker, parse_lock
+from slm.model import GPTConfig
+from slm.train import OutOfData, ShardLoader, StopRule, TrainConfig, Trainer, learning_rate, run_segment
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TINY = GPTConfig(block_size=32, vocab_size=96, n_layer=2, n_head=2, n_embd=32)
+
+
+def tiny_cfg(steps=8):
+    return TrainConfig(model=TINY, total_steps=steps, batch_tokens=4 * 32 * 2, micro_batch=4,
+                       max_lr=3e-3, warmup_frac=0.25, seed=7)
+
+
+@pytest.fixture
+def shards(tmp_path):
+    rng = np.random.default_rng(0)
+    paths = []
+    for i in range(2):
+        tokens = rng.integers(0, 95, size=1500)
+        tokens[::50] = 95  # stands in for the document separator of the tiny vocabulary
+        paths.append(tmp_path / f"train_{i}.bin")
+        write_shard(paths[-1], tokens)
+    return paths
+
+
+def test_learning_rate_warms_up_linearly_and_decays_to_zero_by_cosine():
+    cfg = TrainConfig(total_steps=1000, warmup_frac=0.1, max_lr=1.0)
+    assert learning_rate(0, cfg) == pytest.approx(0.01)
+    assert learning_rate(99, cfg) == pytest.approx(1.0)
+    assert learning_rate(100, cfg) == pytest.approx(1.0)
+    assert learning_rate(550, cfg) == pytest.approx(0.5)
+    assert learning_rate(1000, cfg) == pytest.approx(0.0, abs=1e-12)
+    assert TrainConfig().warmup_steps == 700  # 3.71% of 18,865 steps, as in the reference run
+
+
+def test_weight_decay_falls_on_matrices_and_embeddings_only(shards):
+    t = Trainer(tiny_cfg(), shards, device="cpu")
+    decay, no_decay = t.optimizer.param_groups
+    assert decay["weight_decay"] == 0.1 and no_decay["weight_decay"] == 0.0
+    assert all(p.dim() == 2 for p in decay["params"]) and all(p.dim() == 1 for p in no_decay["params"])
+    assert any(p is t.model.wte.weight for p in decay["params"])
+
+
+def test_loader_follows_the_seed_and_resumes_where_it_was(shards):
+    a = ShardLoader(shards, 4, 32, seed=7)
+    assert a.micro_batches() == 22  # 46 sequences of 33 tokens per shard, 11 micro batches of 4
+    batches = [a.next() for _ in range(22)]
+    with pytest.raises(OutOfData):  # data is never read twice
+        a.next()
+    b = ShardLoader(shards, 4, 32, seed=7)
+    for _ in range(10):
+        b.next()
+    c = ShardLoader(shards, 4, 32, seed=7)
+    c.load_state(b.state())
+    for x, y in batches[10:]:
+        cx, cy = c.next()
+        assert torch.equal(cx, x) and torch.equal(cy, y)
+    x, y = batches[0]
+    assert torch.equal(x[:, 1:], y[:, :-1])
+    seen = {tuple(row.tolist()) for x, _ in batches for row in x}
+    assert len(seen) == 88  # every sequence used once
+    other = ShardLoader(shards, 4, 32, seed=8).next()[0]
+    assert not torch.equal(other, batches[0][0])
+
+
+def test_a_stopped_and_resumed_run_matches_an_unbroken_one(shards, tmp_path):
+    import random
+
+    whole = Trainer(tiny_cfg(), shards, device="cpu")
+    for _ in range(8):
+        whole.train_step()
+    from slm.train import rng_state, set_rng_state
+
+    saved = rng_state()
+    whole_rng = (torch.rand(4), np.random.rand(), random.random())
+    set_rng_state(saved)
+
+    ckpt = tmp_path / "ckpt.pt"
+    first = Trainer(tiny_cfg(), shards, device="cpu")
+    ticks = iter(range(100))
+    stop_after_3 = StopRule(max_seconds=3, clock=lambda: next(ticks))
+    assert run_segment(first, ckpt, stop_after_3, log=lambda s: None) == "segment time is up"
+    assert first.step == 3
+
+    second = Trainer(tiny_cfg(), shards, device="cpu")
+    torch.rand(100), np.random.rand(7), __import__("random").random()  # move every generator on
+    assert run_segment(second, ckpt, StopRule(max_seconds=1e9), log=lambda s: None) == "finished"
+    assert second.step == 8
+    assert second.losses == whole.losses
+    for p, q in zip(second.model.parameters(), whole.model.parameters()):
+        assert torch.equal(p, q)
+    import random
+
+    # Training draws no random numbers, so the generators of both runs stand where
+    # the checkpoint left them only if it restored them.
+    assert torch.equal(torch.rand(4), (whole_state := whole_rng)[0])
+    assert np.random.rand() == whole_state[1] and random.random() == whole_state[2]
+
+
+def test_a_checkpoint_from_another_configuration_is_refused(shards, tmp_path):
+    t = Trainer(tiny_cfg(), shards, device="cpu")
+    t.save(tmp_path / "c.pt")
+    other = Trainer(tiny_cfg(steps=9), shards, device="cpu")
+    with pytest.raises(ValueError, match="different configuration"):
+        other.load(tmp_path / "c.pt")
+    swapped = Trainer(tiny_cfg(), shards[::-1], device="cpu")
+    with pytest.raises(ValueError, match="different shards"):
+        swapped.load(tmp_path / "c.pt")
+
+
+def test_input_from_the_user_stops_the_segment_after_the_current_step(shards, tmp_path):
+    idle = iter([1000.0, 1001.0, 0.4])
+    clock = iter(range(100))
+    stop = StopRule(max_seconds=1e9, idle=lambda: next(idle), clock=lambda: next(clock))
+    t = Trainer(tiny_cfg(), shards, device="cpu")
+    assert run_segment(t, tmp_path / "c.pt", stop, log=lambda s: None) == "the machine's user is back"
+    assert t.step == 3 and (tmp_path / "c.pt").exists()
+
+
+def test_a_process_that_starts_mid_segment_stops_it(shards, tmp_path):
+    clock = iter(range(0, 1000, 20))
+    found = iter([None, "game.exe is running"])
+    stop = StopRule(max_seconds=1e9, blocked=lambda: next(found), blocked_every=30, clock=lambda: next(clock))
+    t = Trainer(tiny_cfg(), shards, device="cpu")
+    assert run_segment(t, tmp_path / "c.pt", stop, log=lambda s: None) == "game.exe is running"
+    assert t.step == 4  # checked at 40 and 80 seconds of a fake clock that moves 20 per step
+
+
+def test_unreadable_idle_time_stops_the_segment(shards, tmp_path):
+    stop = StopRule(max_seconds=1e9, idle=lambda: None)
+    t = Trainer(tiny_cfg(), shards, device="cpu")
+    assert run_segment(t, tmp_path / "c.pt", stop, log=lambda s: None) == "the machine's user is back"
+    assert t.step == 1
+
+
+def test_lock_rules(tmp_path):
+    lock = tmp_path / "heavy.lock"
+    now = datetime(2026, 12, 23, 12, 0)
+    assert lock_blocker(lock, "me", now=now) is None
+    lock.write_text("busy other 2026-12-23 11:00 CST a benchmark\nbusy me 2026-12-23 11:30\n", encoding="utf-8")
+    assert "other holds" in lock_blocker(lock, "me", now=now)
+    lock.write_text("busy other 2026-12-23 09:00 CST\nwaiting first 2026-12-23 11:50 CST tests\n", encoding="utf-8")
+    assert lock_blocker(lock, "me", now=now) is None
+    assert "first has been waiting" in lock_blocker(lock, "me", defer_to=["first"], now=now)
+    lock.write_text("waiting first 2026-12-23 11:50\nbusy first 2026-12-23 11:51\nfree first 2026-12-23 11:55\n", encoding="utf-8")
+    assert lock_blocker(lock, "me", defer_to=["first"], now=now) is None
+    before = lock.read_text(encoding="utf-8")
+    append_lock(lock, "busy", "me", "training", now=now)
+    append_lock(lock, "free", "me", "done", now=now)
+    assert lock.read_text(encoding="utf-8").startswith(before)
+    assert [(line.state, line.job) for line in parse_lock(lock.read_text(encoding="utf-8"))][-2:] == [
+        ("busy", "me"), ("free", "me")]
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location("train_script", REPO_ROOT / "scripts" / "train.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["train_script"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        del sys.modules["train_script"]
+    return mod
+
+
+@pytest.fixture
+def big_shard(tmp_path):
+    path = tmp_path / "big_train_000001.bin"
+    write_shard(path, np.random.default_rng(1).integers(0, 50_000, size=600_000))
+    return path  # 36 micro batches of 16 sequences, enough for one step of 32
+
+
+def run_script(mod, tmp_path, shard, *extra):
+    return mod.main(["--size", "S1", "--steps", "1", "--shards", str(shard), "--checkpoint",
+                     str(tmp_path / "c.pt"), *extra])
+
+
+def test_the_script_does_not_start_while_another_job_holds_the_lock(tmp_path, big_shard, capsys):
+    mod = load_script()
+    lock = tmp_path / "heavy.lock"
+    lock.write_text(f"busy other {datetime.now():%Y-%m-%d %H:%M} CST\n", encoding="utf-8")
+    assert run_script(mod, tmp_path, big_shard, "--lock-file", str(lock), "--idle-minutes", "0") == mod.NOT_STARTED
+    assert "other holds the lock" in capsys.readouterr().out
+    assert not (tmp_path / "c.pt").exists()
+    assert lock.read_text(encoding="utf-8").count("\n") == 1
+
+
+def test_the_script_refuses_while_a_named_process_runs(tmp_path, big_shard, monkeypatch, capsys):
+    mod = load_script()
+    monkeypatch.setattr(mod, "running_processes", lambda: {"game.exe", "python.exe"})
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "0", "--block-process", "Game.exe") == mod.NOT_STARTED
+    assert "game.exe is running" in capsys.readouterr().out
+
+
+def test_the_script_refuses_while_the_user_is_active_or_outside_the_console(tmp_path, big_shard, monkeypatch, capsys):
+    mod = load_script()
+    monkeypatch.setattr(mod, "in_console_session", lambda: True)
+    monkeypatch.setattr(mod, "idle_seconds", lambda: 60.0)
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "20") == mod.NOT_STARTED
+    assert "active 1.0 minutes ago" in capsys.readouterr().out
+    monkeypatch.setattr(mod, "in_console_session", lambda: False)
+    monkeypatch.setattr(mod, "idle_seconds", lambda: 3600.0)
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "20") == mod.NOT_STARTED
+    assert "console session" in capsys.readouterr().out
+
+
+def test_the_script_refuses_too_little_data_and_too_long_a_segment(tmp_path, big_shard, capsys):
+    mod = load_script()
+    assert mod.main(["--size", "S1", "--steps", "2", "--shards", str(big_shard), "--checkpoint",
+                     str(tmp_path / "c.pt"), "--idle-minutes", "0"]) == mod.NOT_STARTED
+    assert "hold 36 micro batches and the run needs 64" in capsys.readouterr().out
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "0", "--max-minutes", "111") == mod.NOT_STARTED
+    assert "may not exceed 110" in capsys.readouterr().out
+    assert mod.shard_paths([big_shard.parent]) == [big_shard]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the last input time is read only on Windows")
+def test_idle_time_reads_on_windows():
+    idle = idle_seconds()
+    assert idle is not None and idle >= 0
+
+
+@pytest.mark.gpu
+def test_a_segment_trains_and_resumes_on_the_gpu(shards, tmp_path):
+    cfg = tiny_cfg(steps=4)
+    t = Trainer(cfg, shards, device="cuda")
+    run_segment(t, tmp_path / "c.pt", StopRule(max_seconds=1e9), log=lambda s: None)
+    assert t.step == 4 and all(np.isfinite(t.losses))
+    again = Trainer(tiny_cfg(steps=4), shards, device="cuda")
+    again.load(tmp_path / "c.pt")
+    assert again.step == 4 and again.losses == t.losses and again.loader.state() == t.loader.state()
