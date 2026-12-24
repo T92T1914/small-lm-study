@@ -45,6 +45,8 @@ Parameter counts include both embeddings and every bias at vocabulary 50,257, an
 
 The primary fit is L(N, D) = E + A / N^alpha + B / D^beta on the six final validation losses, fitted as in Hoffmann and colleagues ([2022](https://arxiv.org/abs/2203.15556), section 3.3 and appendix D.2): Huber loss with delta 1e-3 on the log of the loss, with A = exp(a), B = exp(b) and E = exp(e), minimized by L-BFGS from every point of the grid alpha and beta in {0, 0.5, 1, 1.5, 2}, e in {-1, -0.5, 0, 0.5, 1} and a and b in {0, 5, 10, 15, 20, 25}, keeping the fit with the lowest objective. The point prediction comes from the fit on all six runs. Six points against five parameters leave the fit weakly constrained, so the 95% prediction interval runs from the lowest to the highest of the six predictions made by refitting with one run left out, widened on each side by 1.96 times the seed standard deviation of the final validation loss measured in chapter 3, which stands for the noise of a single main run. The secondary fit is L(C) = E + K / C^gamma over the four runs at 20 tokens per parameter, with C = 6ND. It gives a point prediction only, with no interval, and H1 does not use it. The fit, both predictions and their intervals are committed before the main run starts. The README reports the measured loss against them, a miss included.
 
+Amendment 2 fixes the details of the fit that the paragraph above leaves open. L-BFGS keeps a history of 10 pairs and takes each step with a backtracking line search under the Armijo condition. Each start stops when the largest entry of the gradient is at most 1e-10, when the objective falls by less than 1e-12 of its own value over 25 steps, or when no step along the negative gradient lowers the objective at all. Each of these means double precision can lower that start's objective no further, so the start has converged. The stall rule is relative to the objective's own value, so its scale cannot end a start early. Hoffmann and colleagues averaged the Huber loss over their runs, and the loss scale this gave their L-BFGS-B minimizer ended the original fit before it converged ([Besiroglu and colleagues, 2024](https://doi.org/10.48550/arXiv.2404.10102), section 3). A start that reaches 5,000 steps has not converged. The kept start is still the one with the lowest objective, and no prediction is written when the kept start of the fit on all six runs, of any of the six leave one out refits or of the secondary fit has not converged. The results file also reports how many starts reach the kept objective, within one part in a million or 1e-12, and the spread of their predictions. The seed standard deviation is the sample standard deviation of the three final losses, with the sum of squared deviations divided by 2. The secondary fit uses the same objective, optimizer and rules, starting from the 150 points of the grids of e, a for log K and alpha for gamma. `src/slm/scaling.py` holds the fits and `scripts/fit_scaling.py` writes them.
+
 ## Chapter 3: seed spread
 
 S2 at 1.030B tokens is trained with seeds 0, 1 and 2. The sweep's S2 run is seed 0. The result is the standard deviation of the three final validation losses and the range over the three seeds of HellaSwag `acc_norm`, ARC-Easy `acc_norm` and `mmlu_continuation` `acc`, all at 0 shot, reported beside every single seed comparison in the README. A test fails if any row that the protocol gives three seeds has fewer. The spread is descriptive and carries no hypothesis.
@@ -164,8 +166,20 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
 
 ```json
 {
-  "protocol_version": 2,
+  "protocol_version": 3,
   "long_run_platform": "native-windows",
+  "scaling_fit": {
+    "huber_delta": 0.001,
+    "starts": 4500,
+    "secondary_starts": 150,
+    "history_pairs": 10,
+    "gradient_tolerance": 1e-10,
+    "stall_steps": 25,
+    "stall_relative_tolerance": 1e-12,
+    "max_steps": 5000,
+    "seed_sd_ddof": 1,
+    "seed_z": 1.96
+  },
   "seeds": {
     "sweep": [0],
     "seed_spread_S2": [0, 1, 2],
@@ -223,3 +237,4 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
 ## Amendment log
 
 1. December 23, 2026. The long runs use native Windows, and WSL2 is left out. Chapter 1's measured run on native Windows at `100b219` (`results/throughput-2026-12-23.json`) found that the dispatcher selected the flash attention kernel, which a 2024 [PyTorch forum report](https://discuss.pytorch.org/t/flash-attention-compilation-warning/196692) said the native Windows wheels of that time lacked, and trained GPT-2 124M at 118,200 tokens per second in the short window, 63% of the measured 160.6 TFLOPS matrix multiply ceiling. At the end to end rate of 113,500 tokens per second the main run takes about 24 hours, inside its 40 hour cap. The scheduled task that starts the segments is a Windows task, and its idle check reads the Windows console session, which a WSL2 process cannot see. No WSL2 run was made, so the choice rests on one measured platform and on the 22% to 39% by which every size beat its prediction, not on a measured gap between the two. No training result existed when this amendment was made. `protocol_version` becomes 2 and `long_run_platform` is added to the machine readable block.
+2. December 24, 2026. Chapter 2 gains the stopping rules of the fit, the rule that a fit whose kept start has not converged writes no prediction, the sample standard deviation of the seed losses and the method of the secondary fit, all of which the chapter had left open. No sweep run had started and no training result existed when this amendment was made. `protocol_version` becomes 3 and `scaling_fit` is added to the machine readable block.
