@@ -86,6 +86,8 @@ Chance for a multiple choice benchmark is the mean over its questions of one ove
 
 The models are this study's main run, OpenAI GPT-2 124M (training tokens not published), Pythia-160M at its final checkpoint (about 300B tokens) and SmolLM2-135M (2T tokens), each at a Hugging Face commit pinned in the same amendment as the harness.
 
+Amendment 3 pins the harness, its task configuration and the baselines. Scoring uses `lm_eval` 0.4.13 from PyPI, installed with its `hf` extra, and the task files that release ships for the eight tasks in the table, unchanged. Each of them reads the dataset repository the data chapter hashed and scores the split in the table: `hellaswag`, `lambada_openai`, `piqa`, `arc_easy`, `sciq`, `winogrande` and `arc_challenge` at task version 1.0, and `mmlu_continuation` as the release's group of 57 subject tasks at task version 1.0 under group version 2. Every model runs through the harness's Hugging Face backend in float32 with batch size 16 on the card, with `log_samples` on and the release's default seeds: 0 for Python's generator and 1234 for NumPy, torch and the sampling of few shot examples. The baselines are pinned at these Hub commits: `openai-community/gpt2` at `607a30d783dfa663caf39e06633721c8d4cfcd7e`, the commit the model tests load, `EleutherAI/pythia-160m` at `b56d9bee36300031aeea723b73c4d62ac7fa71a2`, the head of its `step143000` branch, which holds the final checkpoint, and `HuggingFaceTB/SmolLM2-135M` at `93efa2f097d58c2a74874c7e644dbc9b0cee75a2`. The main run's weights are named by their SHA-256 in the amendment that adds their scoring, once they exist. `scripts/score.py` runs every scoring and calls the guard before the harness reads a held out split. Its samples file keeps, for every question, the task, the log likelihood and greedy flag of each choice, the index of the right one, the length of each choice, each metric and the harness's hashes of the document, prompt and target, and leaves out the text of questions and answers. That is enough to recompute every number this chapter reports, including the continuous metric and the chance level, and keeps benchmark text out of the repository. The harness loads each dataset at its current revision on the Hub, not at the commit the data chapter hashed, so a test compares the question counts the protocol fixes with the hashed sets.
+
 Statistics follow Miller ([2024](https://arxiv.org/abs/2411.00640)). A score's standard error is the standard error of the mean over questions, clustered by subject for MMLU. A comparison of two models on the same benchmark reports the paired difference, its standard error, a 95% interval and the correlation of the two models' per question scores. A set with fewer than 300 items uses a Wilson interval for a single score. The README test asserts that every number in the README equals its recomputation from the logged samples.
 
 ### Power
@@ -166,7 +168,7 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
 
 ```json
 {
-  "protocol_version": 3,
+  "protocol_version": 4,
   "long_run_platform": "native-windows",
   "scaling_fit": {
     "huber_delta": 0.001,
@@ -202,6 +204,35 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
     "every_1000_after": true,
     "main_run_steps": 18865,
     "count": 82
+  },
+  "evaluation": {
+    "harness": {
+      "package": "lm_eval",
+      "version": "0.4.13",
+      "backend": "hf",
+      "dtype": "float32",
+      "batch_size": 16,
+      "log_samples": true,
+      "random_seed": 0,
+      "numpy_seed": 1234,
+      "torch_seed": 1234,
+      "fewshot_seed": 1234
+    },
+    "tasks": {
+      "hellaswag": {"split": "validation", "questions": 10042, "metrics": ["acc_norm", "acc"], "shots": [0, 10], "task_version": 1.0},
+      "lambada_openai": {"split": "test", "questions": 5153, "metrics": ["acc", "perplexity"], "shots": [0], "task_version": 1.0},
+      "piqa": {"split": "validation", "questions": 1838, "metrics": ["acc_norm"], "shots": [0], "task_version": 1.0},
+      "arc_easy": {"split": "test", "questions": 2376, "metrics": ["acc_norm"], "shots": [0], "task_version": 1.0},
+      "sciq": {"split": "test", "questions": 1000, "metrics": ["acc_norm"], "shots": [0], "task_version": 1.0},
+      "mmlu_continuation": {"split": "test", "questions": 14042, "metrics": ["acc"], "shots": [0], "task_version": 1.0, "subtasks": 57, "group_version": 2},
+      "winogrande": {"split": "validation", "questions": 1267, "metrics": ["acc"], "shots": [0], "task_version": 1.0},
+      "arc_challenge": {"split": "test", "questions": 1172, "metrics": ["acc_norm"], "shots": [0], "task_version": 1.0}
+    },
+    "models": {
+      "gpt2": {"repository": "openai-community/gpt2", "revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e"},
+      "pythia-160m": {"repository": "EleutherAI/pythia-160m", "revision": "b56d9bee36300031aeea723b73c4d62ac7fa71a2"},
+      "smollm2-135m": {"repository": "HuggingFaceTB/SmolLM2-135M", "revision": "93efa2f097d58c2a74874c7e644dbc9b0cee75a2"}
+    }
   },
   "held_out_splits": {
     "hellaswag": "validation",
@@ -241,3 +272,4 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
 
 1. December 23, 2026. The long runs use native Windows, and WSL2 is left out. Chapter 1's measured run on native Windows at `100b219` (`results/throughput-2026-12-23.json`) found that the dispatcher selected the flash attention kernel, which a 2024 [PyTorch forum report](https://discuss.pytorch.org/t/flash-attention-compilation-warning/196692) said the native Windows wheels of that time lacked, and trained GPT-2 124M at 118,200 tokens per second in the short window, 63% of the measured 160.6 TFLOPS matrix multiply ceiling. At the end to end rate of 113,500 tokens per second the main run takes about 24 hours, inside its 40 hour cap. The scheduled task that starts the segments is a Windows task, and its idle check reads the Windows console session, which a WSL2 process cannot see. No WSL2 run was made, so the choice rests on one measured platform and on the 22% to 39% by which every size beat its prediction, not on a measured gap between the two. No training result existed when this amendment was made. `protocol_version` becomes 2 and `long_run_platform` is added to the machine readable block.
 2. December 24, 2026. Chapter 2 gains the stopping rules of the fit, the rule that a fit whose kept start has not converged writes no prediction, the sample standard deviation of the seed losses and the method of the secondary fit, all of which the chapter had left open. No sweep run had started and no training result existed when this amendment was made. `protocol_version` becomes 3 and `scaling_fit` is added to the machine readable block.
+3. December 24, 2026. Chapter 6 gains the pinned harness, `lm_eval` 0.4.13 with the task files it ships, the backend, precision, batch size and seeds every scoring uses, and the Hub commits of the three baselines, which the chapter required before the first test scoring. No test set had been scored and the ledger was empty when this amendment was made. `protocol_version` becomes 4 and `evaluation` is added to the machine readable block.
