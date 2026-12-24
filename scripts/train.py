@@ -40,7 +40,7 @@ from slm.machine import (  # noqa: E402
     LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, quiet_timing_blocker, running_processes,
 )
 from slm.model import GPTConfig  # noqa: E402
-from slm.protocol import induction_checkpoint_steps, machine_block  # noqa: E402
+from slm.protocol import base_version, induction_checkpoint_steps, machine_block  # noqa: E402
 from slm.train import RunRecords, StopRule, TrainConfig, Trainer, finished_step, run_results, run_segment  # noqa: E402
 
 PADDED_VOCAB = 50_304  # the protocol pads 50,257 for speed, and no token id reaches the padding
@@ -82,6 +82,15 @@ def segment_blocker(args) -> str | None:
     return quiet_timing_blocker(args.lock_file, args.job_name)
 
 
+def installed_triton() -> str | None:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("triton-windows" if os.name == "nt" else "triton")
+    except PackageNotFoundError:
+        return None
+
+
 def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
     """Why the segment may not start, or None."""
     if not shards:
@@ -94,6 +103,13 @@ def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
             return f"this machine runs {platform_kind()} and the protocol's amendment 1 requires {want} for runs on the card"
     if args.max_minutes > MAX_MINUTES:
         return f"--max-minutes may not exceed {MAX_MINUTES}"
+    if torch.cuda.is_available():
+        pinned = machine_block().get("long_run_software") or {}
+        software = {"torch": base_version(torch.__version__), "triton_windows": installed_triton()}
+        for name, version in software.items():
+            if version != pinned.get(name):
+                return (f"this machine has {name.replace('_', '-')} {version} and the protocol's amendment 5 requires "
+                        f"{pinned.get(name)} for runs on the card")
     from slm.train import ShardLoader
 
     have = ShardLoader(shards, cfg.micro_batch, cfg.model.block_size, cfg.seed).micro_batches()

@@ -112,6 +112,35 @@ def platform_errors(doc: dict[str, Any], block_at=None) -> list[str]:
     return errors
 
 
+def base_version(version: Any) -> str | None:
+    """A version string without its local build tag, so `2.15.0+cu132` reads as `2.15.0`."""
+    return version.split("+", 1)[0] if isinstance(version, str) else None
+
+
+def software_errors(doc: dict[str, Any], block: dict[str, Any] | None = None) -> list[str]:
+    """Check a training results file against the torch and triton-windows versions amendment 5 fixed for runs on the card.
+
+    The pin holds for every run of the study, so the check reads the current
+    protocol's block, and the top environment record and every segment's
+    record must name the pinned versions.
+    """
+    if doc.get("kind") != "training_run":
+        return []
+    env = doc.get("environment") or {}
+    segments = doc.get("segments") or []
+    records = [("environment", env)] + [(f"segment {i}", s.get("environment") or {}) for i, s in enumerate(segments)]
+    if not any(record.get("device") == "cuda" for _, record in records):
+        return []
+    want = (block if block is not None else machine_block()).get("long_run_software") or {}
+    errors = []
+    for where, record in records:
+        if base_version(record.get("torch")) != want.get("torch"):
+            errors.append(f"{where} used torch {record.get('torch')!r}, the protocol requires {want.get('torch')!r}")
+        if record.get("triton") != want.get("triton_windows"):
+            errors.append(f"{where} used triton {record.get('triton')!r}, the protocol requires {want.get('triton_windows')!r}")
+    return errors
+
+
 def machine_block_from_text(text: str) -> dict[str, Any]:
     """The JSON block of a protocol text."""
     match = re.search(r"^## Machine readable block\s*```json\n(.*?)\n```", text, re.S | re.M)
