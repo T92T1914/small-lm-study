@@ -1,0 +1,47 @@
+# Scaling fit
+
+Chapter 2 of [`PROTOCOL.md`](../PROTOCOL.md) predicts the final validation loss of the main run from a sweep of six smaller runs, before the main run starts. `src/slm/scaling.py` holds the fits and `scripts/fit_scaling.py` turns the sweep's results files into `results/scaling-prediction-main-run.json`. The code was merged before any sweep run started, so the method could not be chosen after seeing a loss.
+
+## Method
+
+The primary fit is L(N, D) = E + A / N^alpha + B / D^beta, as in Hoffmann and colleagues ([2022](https://arxiv.org/abs/2203.15556), section 3.3 and appendix D.2). N counts every parameter at vocabulary 50,257, both embeddings and every bias included, and D is the steps of the run times 524,288 tokens. With A = exp(a), B = exp(b) and E = exp(e), the predicted log loss is the log of exp(a - alpha log N) + exp(b - beta log D) + exp(e). The objective is the Huber loss with delta 1e-3 between that and the log of each run's final validation loss, summed over the runs.
+
+L-BFGS minimizes the objective from each of the 4,500 points of the protocol's grid: alpha and beta in {0, 0.5, 1, 1.5, 2}, e in {-1, -0.5, 0, 0.5, 1}, and a and b in {0, 5, 10, 15, 20, 25}. The start with the lowest objective is kept, and its parameters give the point prediction for N = 124,439,808 and D = 9,890,693,120.
+
+The 95% prediction interval for H1 refits the model six times, each time with one run left out, and runs from the lowest to the highest of the six predictions. Each end is then moved out by 1.96 times the standard deviation of the final validation loss over the three S2 seeds of chapter 3, which stands for the noise of a single main run. The standard deviation divides the sum of squared deviations by 2, one less than the number of seeds.
+
+The secondary fit is L(C) = E + K / C^gamma over the four runs at 20 tokens per parameter, with C = 6ND. It uses the same objective, optimizer and stopping rules, from the 150 points that pair the grid of e with the grid of a for log K and the grid of alpha for gamma. It gives a point prediction only, and H1 does not use it.
+
+## The optimizer
+
+The 4,500 starts run together as independent problems in NumPy, each with its own history of 10 pairs, its own step and its own backtracking line search under the Armijo condition, after Nocedal and Wright (2006, algorithm 7.4). A pair enters a start's history only when the curvature s . y is positive, which keeps the inverse Hessian estimate positive definite without a Wolfe line search. A test checks that a start reaches the same point and takes the same number of steps whether it runs alone or beside others, and another checks that one start reaches the objective `torch.optim.LBFGS` finds with a strong Wolfe line search.
+
+A start stops on one of four rules. Three mean converged: the largest entry of the gradient is at most 1e-10, the objective fell by less than 1e-12 of its own value over the last 25 steps, or no step along the negative gradient lowers the objective at all. A start whose L-BFGS step finds no lower objective first clears its history and tries the negative gradient, so the third rule never fires on a stale history. The fourth rule, 5,000 steps, means not converged. Amendment 2 of the protocol fixed these rules before any sweep run.
+
+The objective is summed because averaging it is what ended the original fit early. Besiroglu and colleagues ([2024](https://doi.org/10.48550/arXiv.2404.10102), section 3, read for this page on December 24, 2026) report that Hoffmann and colleagues averaged the Huber loss over their runs and that the loss scale this gave their L-BFGS-B minimizer ended the optimization before it converged, in the fit and in the bootstrap. The stall rule here is relative to the objective's own value, so its scale cannot end a start early.
+
+## What the script checks
+
+`scripts/fit_scaling.py` takes the eight training results files, the six sweep runs and S2 at 1,964 steps with seeds 1 and 2, in any order. It identifies each file by model shape, steps and seed, and refuses to fit when any of these fail:
+
+1. Every one of the six sweep runs at seed 0 is present, and seeds 0, 1 and 2 of S2 at 1,964 steps.
+2. No two files give the same run, and no file gives a run outside chapters 2 and 3.
+3. Each file passes the results schema, names the protocol committed at its own revision and records the platform amendment 1 fixed.
+4. Each run started from a clean checkout, trained on FineWeb shards alone with the protocol's batch of 524,288 tokens, finished its last step and has a final validation loss.
+
+It then writes no prediction when the kept start of any of the eight fits, the fit on all six runs, the six leave one out refits and the secondary fit, has not converged. The results file holds every run's file name, SHA-256, revision and loss, every fit's parameters, objective, stopping rule and step count, how many starts reached the kept objective within one part in a million or 1e-12, the spread of their predictions, the six leave one out predictions, the seed standard deviation and the interval.
+
+```
+python scripts/fit_scaling.py results/<the six sweep runs>.json results/<the two seed runs>.json
+```
+
+## Numerical behavior
+
+The tests fit losses generated from Hoffmann and colleagues' published constants (E = 1.69, A = 406.4, B = 410.7, alpha = 0.34, beta = 0.28) at the sweep's six points. Without noise, the full grid recovers all five constants to a relative error under 1e-6 and the main run loss to within 1e-9. On those losses 3,270 of the 4,500 starts stop on the gradient rule, 332 stall and 898 reach the 5,000 step cap. In 892 of those 898, one of the three terms of the law is below 0.1% of the predicted loss at every run, a plateau where that term's gradient almost vanishes. The lowest objective among them is 7.3e-6 against 1.5e-29 for the kept start, so they cost most of the run time without coming near the kept fit. With noise of 0.3% on each loss, many starts reach the same minimum and their predictions agree to within 1e-5.
+
+## Limits
+
+1. Six runs against five parameters leave the fit weakly constrained. The protocol's interval reflects that through the leave one out spread, and the README will report a miss as a miss.
+2. The sweep uses the same learning rate, batch and warmup fraction at every size, so the fit describes this recipe and not each size's best loss.
+3. The tests use synthetic losses from another study's constants. They show that the code recovers a law it was given, not that this study's losses follow one.
+4. A full run of the script takes a few minutes on one CPU, about 20 seconds for each of the eight fits on a busy machine.
