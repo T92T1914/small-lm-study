@@ -56,8 +56,9 @@ from slm.envrecord import RESULTS_DIR, detect_attention_backend, environment_rec
 from slm.protocol import machine_block  # noqa: E402
 
 PURPOSES = ("final", "rerun")
-# Enough of a Hub repository to load the model and its tokenizer: configs,
-# safetensors weights, vocabularies and sentencepiece models.
+# Enough of a Hub repository to load the model and its tokenizer: the
+# configs, safetensors weights, vocabularies and sentencepiece models at its
+# top level, not the exports some repositories keep in subfolders.
 WEIGHT_PATTERNS = ["*.json", "*.safetensors", "*.txt", "*.model"]
 KEPT = ("doc_id", "filtered_resps", "filter", "metrics", "doc_hash", "prompt_hash", "target_hash")
 
@@ -154,7 +155,8 @@ def main(argv: list[str] | None = None) -> int:
     from huggingface_hub import snapshot_download
 
     try:
-        snapshot_download(pinned["repository"], revision=pinned["revision"], allow_patterns=WEIGHT_PATTERNS)
+        snapshot_download(pinned["repository"], revision=pinned["revision"], allow_patterns=WEIGHT_PATTERNS,
+                          ignore_patterns=["*/*"])
     except Exception as exc:  # any failure here must stop the scoring before the ledger records it
         raise Refused(f"the weights of {pinned['repository']} at {pinned['revision']} could not be fetched: "
                       f"{exc}") from exc
@@ -174,18 +176,21 @@ def main(argv: list[str] | None = None) -> int:
     except guard.ScoringRefused as exc:
         raise Refused(f"the guard refused the scoring: {exc}") from exc
 
+    # The task objects are built once and handed to the harness, so the
+    # right answers and choice lengths below come from the objects it scored.
     task_manager = TaskManager(include_path=str(args.include_path) if args.include_path else None)
+    loaded = task_manager.load([args.task])
+    groups = loaded.get("groups") or {}
+    scored_object = groups[args.task] if args.task in groups else loaded["tasks"][args.task]
+    tasks = loaded["tasks"]
     out = lm_eval.simple_evaluate(
         model=harness["backend"],
         model_args={"pretrained": pinned["repository"], "revision": pinned["revision"], "dtype": harness["dtype"]},
-        tasks=[args.task], num_fewshot=args.shots, batch_size=batch_size, device=args.device,
+        tasks=[scored_object], num_fewshot=args.shots, batch_size=batch_size, device=args.device,
         log_samples=True, task_manager=task_manager,
         random_seed=harness["random_seed"], numpy_random_seed=harness["numpy_seed"],
         torch_random_seed=harness["torch_seed"], fewshot_random_seed=harness["fewshot_seed"],
     )
-    # The same task objects the harness built, read again from the cached datasets.
-    tasks = task_manager.load([args.task])["tasks"]
-
     lines = [json.dumps(sample_record(task_name, sample, tasks[task_name]), sort_keys=True)
              for task_name in sorted(out["samples"]) for sample in out["samples"][task_name]]
     text = "\n".join(lines) + "\n"

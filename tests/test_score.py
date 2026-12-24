@@ -96,6 +96,8 @@ def test_the_installed_harness_is_the_pinned_one_and_its_tasks_match(evaluation,
 
 
 def test_mmlu_continuation_groups_the_57_subjects_of_the_hashed_set(evaluation, harness_index):
+    from lm_eval.api.registry import DEFAULT_METRIC_REGISTRY
+
     cfg = evaluation["tasks"]["mmlu_continuation"]
     group, tags, subtasks = mmlu_subtasks(harness_index)
     assert len(tags) == 4 and len(subtasks) == cfg["subtasks"]
@@ -111,6 +113,7 @@ def test_mmlu_continuation_groups_the_57_subjects_of_the_hashed_set(evaluation, 
         assert sub["metadata"]["version"] == cfg["task_version"], name
         # No metric list, so the harness scores its default multiple choice metrics, acc among them.
         assert sub.get("metric_list") is None, name
+        assert "acc" in DEFAULT_METRIC_REGISTRY["multiple_choice"]
         subjects.add(sub["dataset_name"])
     # The hashed set is the "all" configuration, the 57 subject configurations together.
     assert len(subjects) == 57 and EVAL_SETS["mmlu"]["config"] == "all"
@@ -325,11 +328,15 @@ def test_a_cloze_task_recomputes_its_perplexity_and_accuracy(score, made):
     assert "west" not in text
 
 
-def test_a_question_count_other_than_the_protocols_is_recorded_and_fails(score, made):
+def test_a_question_count_other_than_the_protocols_is_recorded_and_fails(score, made, monkeypatch):
     made["block"]["evaluation"]["tasks"]["made_choice"]["questions"] = 5
+    # Clean for the guard, then dirty when the script records the tree after the run.
+    states = iter([("a" * 40, False), ("a" * 40, True)])
+    monkeypatch.setattr(guard, "git_revision", lambda: next(states))
     assert run_made(score, made, "made_choice") == 1
     doc, _, _ = written(made, "made_choice")
     assert (doc["questions_scored"], doc["questions_match_protocol"]) == (4, False)
+    assert doc["environment"]["revision_dirty"] is True
 
 
 def must_not_run(*args, **kwargs):
