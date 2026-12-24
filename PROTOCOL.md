@@ -28,7 +28,7 @@ The throughput predictions are committed in `docs/performance-model.md` before a
 6. Differences under 3% count as noise.
 7. Every prediction that misses its measurement by more than 25% carries a reason or the words not explained.
 
-Before the scaling sweep, native Windows or WSL2 for the long runs is chosen from chapter 1's measured numbers and recorded as an amendment.
+Before the scaling sweep, native Windows or WSL2 for the long runs is chosen from chapter 1's measured numbers and recorded as an amendment. Amendment 1 chose native Windows. Every run of the segment runner on a CUDA device, from the sweep, the seed spread, the main run, the FineWeb-Edu arm and the two layer model of chapter 9, runs on native Windows and records `native-windows` as its platform in the environment record of every segment. A test fails when a training results file in the repository records any other platform or comes from a revision older than amendment 1. Fine tuning is outside this rule and chooses its platform in its own amendment if it needs one.
 
 ## Chapter 2: scaling sweep and prediction
 
@@ -164,7 +164,8 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
 
 ```json
 {
-  "protocol_version": 1,
+  "protocol_version": 2,
+  "long_run_platform": "native-windows",
   "seeds": {
     "sweep": [0],
     "seed_spread_S2": [0, 1, 2],
@@ -221,4 +222,4 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
 
 ## Amendment log
 
-No amendments yet.
+1. December 23, 2026. The long runs use native Windows, and WSL2 is left out. Chapter 1's measured run on native Windows at `100b219` (`results/throughput-2026-12-23.json`) found that the dispatcher selected the flash attention kernel, which a 2024 [PyTorch forum report](https://discuss.pytorch.org/t/flash-attention-compilation-warning/196692) said the native Windows wheels of that time lacked, and trained GPT-2 124M at 118,200 tokens per second in the short window, 63% of the measured 160.6 TFLOPS matrix multiply ceiling. At the end to end rate of 113,500 tokens per second the main run takes about 24 hours, inside its 40 hour cap. The scheduled task that starts the segments is a Windows task, and its idle check reads the Windows console session, which a WSL2 process cannot see. No WSL2 run was made, so the choice rests on one measured platform and on the 22% to 39% by which every size beat its prediction, not on a measured gap between the two. No training result existed when this amendment was made. `protocol_version` becomes 2 and `long_run_platform` is added to the machine readable block.

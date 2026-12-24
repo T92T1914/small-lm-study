@@ -214,6 +214,24 @@ def test_the_script_refuses_while_the_user_is_active_or_outside_the_console(tmp_
     assert "console session" in capsys.readouterr().out
 
 
+def test_the_script_refuses_a_run_on_the_card_outside_the_protocol_platform(tmp_path, big_shard, monkeypatch, capsys):
+    mod = load_script()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(mod, "platform_kind", lambda: "wsl2")
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "0") == mod.NOT_STARTED
+    assert "runs wsl2 and the protocol's amendment 1 requires native-windows" in capsys.readouterr().out
+    assert not (tmp_path / "c.pt").exists()
+    # A run on the CPU is not held to the platform, so the next rule is the one that refuses.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "0", "--max-minutes", "111") == mod.NOT_STARTED
+    assert "may not exceed 110" in capsys.readouterr().out
+    # On the card under native Windows the platform rule passes too.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(mod, "platform_kind", lambda: "native-windows")
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "0", "--max-minutes", "111") == mod.NOT_STARTED
+    assert "may not exceed 110" in capsys.readouterr().out
+
+
 def test_the_script_refuses_too_little_data_and_too_long_a_segment(tmp_path, big_shard, capsys):
     mod = load_script()
     assert mod.main(["--size", "S1", "--steps", "2", "--shards", str(big_shard), "--checkpoint",

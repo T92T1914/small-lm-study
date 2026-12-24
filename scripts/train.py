@@ -34,12 +34,12 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from slm.envrecord import RESULTS_DIR, environment_record, write_results  # noqa: E402
+from slm.envrecord import RESULTS_DIR, environment_record, platform_kind, write_results  # noqa: E402
 from slm.machine import (  # noqa: E402
     LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, running_processes,
 )
 from slm.model import GPTConfig  # noqa: E402
-from slm.protocol import induction_checkpoint_steps  # noqa: E402
+from slm.protocol import induction_checkpoint_steps, machine_block  # noqa: E402
 from slm.train import RunRecords, StopRule, TrainConfig, Trainer, finished_step, run_results, run_segment  # noqa: E402
 
 PADDED_VOCAB = 50_304  # the protocol pads 50,257 for speed, and no token id reaches the padding
@@ -77,6 +77,12 @@ def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
     """Why the segment may not start, or None."""
     if not shards:
         return "no training shards were given"
+    import torch
+
+    if torch.cuda.is_available():
+        want = machine_block()["long_run_platform"]
+        if platform_kind() != want:
+            return f"this machine runs {platform_kind()} and the protocol's amendment 1 requires {want} for runs on the card"
     if args.max_minutes > MAX_MINUTES:
         return f"--max-minutes may not exceed {MAX_MINUTES}"
     from slm.train import ShardLoader

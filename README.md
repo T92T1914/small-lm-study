@@ -56,7 +56,7 @@ Each command checks every file against the SHA-256 the Hugging Face Hub records 
 
 ## Hardware
 
-Training and evaluation will run on one NVIDIA GeForce RTX 4090 with 24 GB of memory under Windows 11, and every results file will record whether a run used native Windows or WSL2. The machine is shared, so long runs will execute in segments. The [segment runner](docs/segment-runner.md) saves the full optimizer, random number generator and data position state at each checkpoint, and the next segment resumes from it.
+Training and evaluation will run on one NVIDIA GeForce RTX 4090 with 24 GB of memory under Windows 11. The first amendment to the protocol fixed native Windows for every pretraining run on the card, after the measured run on December 23, 2026 found the flash attention kernel selected there, and WSL2 was not measured. Every results file records the platform it ran on, and the tests reject a training results file from a run on the card that names any other platform. The machine is shared, so long runs will execute in segments. The [segment runner](docs/segment-runner.md) saves the full optimizer, random number generator and data position state at each checkpoint, and the next segment resumes from it.
 
 ## License
 

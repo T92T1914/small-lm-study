@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from slm import envrecord
-from slm.protocol import protocol_errors
+from slm.protocol import platform_errors, protocol_errors
 from slm.envrecord import (
     ATTENTION_BACKENDS,
     detect_attention_backend,
@@ -31,7 +31,7 @@ def test_every_results_file_in_the_repository_passes_the_schema():
     failures = {}
     for path in iter_results_files():
         doc = json.loads(path.read_text(encoding="utf-8"))
-        errors = validate_results(doc) or protocol_errors(doc)
+        errors = validate_results(doc) or protocol_errors(doc) or platform_errors(doc)
         if errors:
             failures[str(path)] = errors
     assert not failures, failures
