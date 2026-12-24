@@ -8,15 +8,15 @@ extra seeds of chapter 3, in any order:
 Each file is identified by its model shape, steps and seed. The script
 refuses to fit unless it has all six sweep runs at seed 0 and S2 at 1,964
 steps with seeds 1 and 2, each trained on FineWeb with the protocol's batch,
-each passing the results schema, naming the protocol committed at its own
-revision, recording the platform the protocol fixes and coming from a clean
-checkout. It then fits L(N, D) on the six runs, refits with each run left
+each run on the card, passing the results schema, naming the protocol
+committed at its own revision, recording the platform the protocol fixes and
+coming from a clean checkout. It then fits L(N, D) on the six runs, refits with each run left
 out, takes the seed standard deviation from the three S2 seeds, fits L(C)
 on the four runs at 20 tokens per parameter, and writes
 `results/scaling-prediction-<name>.json`. It refuses to write when the kept
 start of any fit has not converged.
 
-`--grid-stride` keeps every k-th start of each grid and `--max-iter` lowers
+`--grid-stride` keeps one start in every k of each grid and `--max-iter` lowers
 the cap on steps for each start. Both exist for tests. A results file says
 whether its settings are the ones the protocol fixes.
 """
@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -78,6 +79,8 @@ def read_run(path: Path) -> dict:
     if doc.get("kind") != "training_run":
         raise Refused(f"{path}: not a training run results file")
     env = doc["environment"]
+    if env["device"] != "cuda":
+        raise Refused(f"{path}: the run did not train on the card, so the protocol's platform rule cannot apply to it")
     if env["revision_dirty"]:
         raise Refused(f"{path}: the run started from a checkout whose tracked files differed from {env['revision'][:12]}")
     cfg = doc["config"]
@@ -94,7 +97,7 @@ def read_run(path: Path) -> dict:
         raise Refused(f"{path}: the run did not train on FineWeb shards alone")
     final = doc.get("final_validation") or {}
     loss = final.get("loss")
-    if not isinstance(loss, (int, float)) or isinstance(loss, bool) or not loss > 0:
+    if not isinstance(loss, (int, float)) or isinstance(loss, bool) or not math.isfinite(loss) or not loss > 0:
         raise Refused(f"{path}: no final validation loss")
     return {
         "file": Path(path).name, "sha256": hashlib.sha256(raw).hexdigest(), "revision": env["revision"],
@@ -120,11 +123,11 @@ def sort_runs(records: list[dict]) -> tuple[list[dict], list[dict]]:
     missing = [k for k in sweep_keys if k not in by_key]
     if missing:
         found = len(sweep_keys) - len(missing)
-        raise Refused(f"the fit needs the six sweep runs and found {found}; missing "
+        raise Refused(f"the fit needs the six sweep runs and found {found}, missing "
                       + ", ".join(f"{s} at {n} steps" for s, n, _ in missing))
     missing_seeds = [k for k in seed_keys if k not in by_key]
     if missing_seeds:
-        raise Refused("the interval needs S2 at 1964 steps with seeds 0, 1 and 2; missing seeds "
+        raise Refused("the interval needs S2 at 1964 steps with seeds 0, 1 and 2, missing seeds "
                       + ", ".join(str(k[2]) for k in missing_seeds))
     return [by_key[k] for k in sweep_keys], [by_key[k] for k in seed_keys]
 
@@ -134,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("runs", nargs="+", type=Path, help="training results files of the sweep and the seed runs")
     ap.add_argument("--name", default="main-run", help="results file name after scaling-prediction-")
     ap.add_argument("--results-dir", type=Path, default=RESULTS_DIR)
-    ap.add_argument("--grid-stride", type=int, default=1, help="keep every k-th start of each grid, for tests")
+    ap.add_argument("--grid-stride", type=int, default=1, help="keep one start in every k of each grid, for tests")
     ap.add_argument("--max-iter", type=int, default=sc.MAX_ITER, help="steps allowed to each start, for tests")
     args = ap.parse_args(argv)
     if args.grid_stride < 1 or args.max_iter < 1:
@@ -150,14 +153,17 @@ def main(argv: list[str] | None = None) -> int:
     primary_grid = sc.primary_grid()[::args.grid_stride]
     compute_grid = sc.compute_grid()[::args.grid_stride]
 
-    primary = sc.fit_primary(runs, grid=primary_grid, max_iter=args.max_iter)
-    point = sc.primary_predict(primary.theta, sc.MAIN_RUN_N, sc.MAIN_RUN_D)
-    loo = sc.leave_one_out(runs, fitter=lambda rs: sc.fit_primary(rs, grid=primary_grid, max_iter=args.max_iter))
-    sd = sc.seed_sd([r["loss"] for r in seeds])
-    low, high = sc.prediction_interval([p for _, _, p in loo], sd)
     compute_set = [run for run, r in zip(runs, sweep) if (r["size"], r["steps"]) in set(sc.COMPUTE_RUNS)]
     main_c = 6.0 * sc.MAIN_RUN_N * sc.MAIN_RUN_D
-    secondary = sc.fit_compute(compute_set, grid=compute_grid, max_iter=args.max_iter)
+    try:
+        primary = sc.fit_primary(runs, grid=primary_grid, max_iter=args.max_iter)
+        loo = sc.leave_one_out(runs, fitter=lambda rs: sc.fit_primary(rs, grid=primary_grid, max_iter=args.max_iter))
+        secondary = sc.fit_compute(compute_set, grid=compute_grid, max_iter=args.max_iter)
+    except ArithmeticError as exc:
+        raise Refused(f"no prediction is written: {exc}") from exc
+    point = sc.primary_predict(primary.theta, sc.MAIN_RUN_N, sc.MAIN_RUN_D)
+    sd = sc.seed_sd([r["loss"] for r in seeds])
+    low, high = sc.prediction_interval([p for _, _, p in loo], sd)
 
     fits = [("primary", primary), ("secondary", secondary)] + [(f"leave out {name}", f) for name, f, _ in loo]
     unconverged = [f"{label} ({fit.status})" for label, fit in fits if not fit.converged]
@@ -172,7 +178,8 @@ def main(argv: list[str] | None = None) -> int:
             "huber_delta": sc.HUBER_DELTA, "grid_stride": args.grid_stride,
             "primary_starts": len(primary_grid), "secondary_starts": len(compute_grid),
             "gtol": sc.GTOL, "stall_iters": sc.STALL_ITERS, "stall_rtol": sc.STALL_RTOL,
-            "max_iter": args.max_iter, "memory": sc.MEMORY, "seed_z": sc.SEED_Z,
+            "max_iter": args.max_iter, "memory": sc.MEMORY, "armijo_c1": sc.ARMIJO_C1,
+            "max_halvings": sc.MAX_HALVINGS, "curvature_tol": sc.CURVATURE_TOL, "seed_z": sc.SEED_Z,
             "settings_follow_protocol": args.grid_stride == 1 and args.max_iter == sc.MAX_ITER,
         },
         "sweep_runs": sweep,

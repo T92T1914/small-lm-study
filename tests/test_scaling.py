@@ -56,7 +56,9 @@ def test_the_fit_settings_equal_the_protocol_block():
     assert machine_block()["scaling_fit"] == {
         "huber_delta": sc.HUBER_DELTA, "starts": len(sc.primary_grid()), "secondary_starts": len(sc.compute_grid()),
         "history_pairs": sc.MEMORY, "gradient_tolerance": sc.GTOL, "stall_steps": sc.STALL_ITERS,
-        "stall_relative_tolerance": sc.STALL_RTOL, "max_steps": sc.MAX_ITER, "seed_sd_ddof": 1, "seed_z": sc.SEED_Z,
+        "stall_relative_tolerance": sc.STALL_RTOL, "max_steps": sc.MAX_ITER, "armijo_c1": sc.ARMIJO_C1,
+        "max_halvings": sc.MAX_HALVINGS, "curvature_tolerance": sc.CURVATURE_TOL, "seed_sd_ddof": 1,
+        "seed_z": sc.SEED_Z,
     }
     assert sc.seed_sd([0.0, 2.0]) == statistics.stdev([0.0, 2.0])  # ddof 1
 
@@ -119,7 +121,7 @@ def test_lbfgs_solves_each_row_as_its_own_problem():
     for i in range(len(starts)):
         alone = sc.lbfgs(rosenbrock, starts[i:i + 1])
         # The same steps whatever else runs beside it.
-        assert alone.x[0] == pytest.approx(together.x[i], abs=0)
+        assert np.array_equal(alone.x[0], together.x[i])
         assert alone.iterations[0] == together.iterations[i]
 
 
@@ -154,6 +156,16 @@ def test_lbfgs_reaches_the_minimum_torch_finds():
 def test_a_start_at_the_iteration_cap_has_not_converged():
     result = sc.lbfgs(rosenbrock, np.array([[-1.2, 1.0]]), max_iter=3)
     assert sc.STATUS[result.status[0]] == "iteration_cap" and not result.converged()[0]
+
+
+def test_the_point_after_the_last_pass_is_checked_against_the_gradient_rule():
+    start = np.array([[-1.2, 1.0]])
+    free = sc.lbfgs(rosenbrock, start)
+    assert sc.STATUS[free.status[0]] == "gradient"
+    # Allowed exactly the passes it needed, the start ends on the same point and still counts as converged.
+    capped = sc.lbfgs(rosenbrock, start, max_iter=int(free.iterations[0]))
+    assert np.array_equal(capped.x[0], free.x[0])
+    assert sc.STATUS[capped.status[0]] == "gradient"
 
 
 def test_the_fit_recovers_known_parameters_and_the_prediction():
@@ -243,13 +255,22 @@ def script():
 
 @pytest.fixture(scope="module")
 def committed_env():
-    """An environment record that names the protocol committed at this checkout's revision."""
+    """The record of a run on the card that names the protocol committed at this checkout's revision.
+
+    The GPU fields are filled in by hand, so the files look like the sweep's
+    on a machine without a card as well.
+    """
     env = environment_record(attention=detect_attention_backend(device="cpu", dtype=torch.float32, seq_len=64,
                                                                 requires_grad=False))
     committed = protocol_sha256_at(env["revision"])
     if committed is None:
         pytest.skip("PROTOCOL.md is not committed at this revision")
-    env.update(device="cpu", peak_memory_bytes=None, revision_dirty=False, protocol_sha256=committed)
+    env.update(device="cuda", platform="native-windows", revision_dirty=False, protocol_sha256=committed,
+               gpu="NVIDIA GeForce RTX 4090", driver="621.47", cuda="13.2", cudnn=92600, triton="3.9.0",
+               compute_capability="8.9", power_limit_w=450.0, cuda_matmul_fp32_precision="ieee",
+               peak_memory_bytes=1 << 30,
+               clocks_mhz={"sm": 2520.0, "memory": 10501.0, "max_sm": 3105.0, "max_memory": 10501.0})
+    assert validate_results({"environment": env}) == []
     return env
 
 
@@ -266,7 +287,7 @@ def run_doc(env, size, steps, seed, loss, prefix="fineweb_train_"):
         "steps": steps, "tokens": steps * sc.BATCH_TOKENS,
         "shards": [[f"{prefix}000001.bin", 100_000_000], [f"{prefix}000002.bin", 100_000_000]],
         "final_validation": {"step": steps, "loss": loss, "tokens": 99_999_999},
-        "segments": [],
+        "segments": [{"environment": copy.deepcopy(env), "start_step": 0, "end_step": steps}],
     }
 
 
@@ -319,7 +340,7 @@ def test_the_script_writes_a_results_file_whose_numbers_recompute(script, commit
 
 def test_the_script_refuses_fewer_than_six_sweep_runs(script, committed_env, tmp_path):
     paths = write_runs(tmp_path, committed_env, skip={("S3", 3131, 0)})
-    with pytest.raises(SystemExit, match="found 5; missing S3 at 3131 steps"):
+    with pytest.raises(SystemExit, match="found 5, missing S3 at 3131 steps"):
         script.main([*map(str, paths), "--results-dir", str(tmp_path / "results")])
     assert not (tmp_path / "results").exists()
 
@@ -341,6 +362,9 @@ def test_the_script_refuses_a_run_from_another_protocol(script, committed_env, t
     (lambda doc: doc["config"].update(batch_tokens=262_144), "the batch is 262144 tokens"),
     (lambda doc: doc.update(final_validation=None), "no final validation loss"),
     (lambda doc: doc.update(kind="throughput"), "not a training run"),
+    (lambda doc: doc["final_validation"].update(loss=math.inf), "no final validation loss"),
+    (lambda doc: doc["environment"].update(device="cpu", peak_memory_bytes=None), "did not train on the card"),
+    (lambda doc: doc["segments"][0]["environment"].update(platform="wsl2"), "segment 0 ran on 'wsl2'"),
 ])
 def test_the_script_refuses_a_run_that_breaks_the_recipe(script, committed_env, tmp_path, change, message):
     def edit(size, steps, seed, doc):
@@ -350,6 +374,14 @@ def test_the_script_refuses_a_run_that_breaks_the_recipe(script, committed_env, 
     paths = write_runs(tmp_path, committed_env, change=edit)
     with pytest.raises(SystemExit, match=message):
         script.main([*map(str, paths), "--results-dir", str(tmp_path / "results")])
+
+
+def test_the_script_writes_nothing_when_a_kept_start_has_not_converged(script, committed_env, tmp_path):
+    paths = write_runs(tmp_path, committed_env)
+    out = tmp_path / "results"
+    with pytest.raises(SystemExit, match="did not converge, so no prediction is written: primary"):
+        script.main([*map(str, paths), "--results-dir", str(out), "--grid-stride", "30", "--max-iter", "1"])
+    assert not out.exists()
 
 
 def test_the_script_refuses_missing_seeds_and_duplicates(script, committed_env, tmp_path):

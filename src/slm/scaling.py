@@ -21,12 +21,11 @@ the original fit before it converged. The stall rule here is relative, so the
 objective's scale cannot end a start early.
 
 L-BFGS runs on all starts at once as independent problems, each with its
-own history, step and line search, so the 4,500 starts take seconds rather
-than the minutes one optimizer call per start would take in Python. Each
-step is the two loop recursion of Nocedal and Wright (2006, algorithm 7.4)
+own history, step and line search, so NumPy works on every running start in
+one array operation. Each step is the two loop recursion of Nocedal and Wright (2006, algorithm 7.4)
 with a backtracking line search under the Armijo condition. A pair (s, y)
-enters a start's history only when s . y is positive, so the inverse
-Hessian estimate stays positive definite without a Wolfe line search.
+enters a start's history only when s . y exceeds 1e-10 times |s| |y|, so the
+inverse Hessian estimate stays positive definite without a Wolfe line search.
 
 The interval of H1 runs from the lowest to the highest of the six
 predictions made by refitting with one run left out, widened on each side by
@@ -76,20 +75,24 @@ MAIN_RUN_STEPS = 18_865
 MAIN_RUN_D = MAIN_RUN_STEPS * BATCH_TOKENS  # 9,890,693,120
 SEED_Z = 1.96
 
-# Stopping rules for each start. A start stops when the largest entry of its
-# gradient is at most GTOL, when its objective fell by less than STALL_RTOL of
-# itself over the last STALL_ITERS steps, or when no step along the negative
-# gradient lowers its objective at all, after a failed L-BFGS step has cleared
-# its history. Each of these says that double precision can lower the
-# objective no further, so the start has converged. A start that reaches
-# MAX_ITER, or whose starting point has no finite objective, has not.
+# Stopping rules for each start, as amendment 2 of the protocol fixes them. A
+# start stops when the largest entry of its gradient is at most GTOL, when its
+# objective fell by less than STALL_RTOL of itself over the last STALL_ITERS
+# accepted steps, or when the line search accepts no step along the negative
+# gradient, after a failed L-BFGS step has cleared its history. The protocol
+# counts these as converged. They say the start stopped moving, not that it
+# reached the bottom of its basin, and starts on plateaus where one term of the
+# law has almost vanished stop on them too. A start still running after
+# MAX_ITER passes, or whose starting point has no finite objective, has not
+# converged.
 GTOL = 1e-10
 STALL_ITERS = 25
 STALL_RTOL = 1e-12
 MAX_ITER = 5_000
 MEMORY = 10
 ARMIJO_C1 = 1e-4
-MAX_HALVINGS = 60
+MAX_HALVINGS = 60  # the line search tries steps 1, 1/2, ..., 2^-59
+CURVATURE_TOL = 1e-10  # a pair enters the history only when s . y > CURVATURE_TOL |s| |y|
 # Starts whose objective is within SAME_MINIMUM_RTOL of the best, or within
 # SAME_MINIMUM_ATOL of it when both are near zero, count as reaching the same
 # minimum, and the spread of their predictions is reported.
@@ -284,7 +287,7 @@ def lbfgs(fun: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]], x0: np.nda
         y = g_new - g
         sy = (s * y).sum(1)
         yy = (y * y).sum(1)
-        keep = moved & (sy > 1e-10 * np.sqrt((s * s).sum(1) * yy)) & (yy > 0)
+        keep = moved & (sy > CURVATURE_TOL * np.sqrt((s * s).sum(1) * yy)) & (yy > 0)
         if keep.any():
             s_hist[keep, 1:], y_hist[keep, 1:], rho[keep, 1:] = s_hist[keep, :-1], y_hist[keep, :-1], rho[keep, :-1]
             s_hist[keep, 0], y_hist[keep, 0] = s[keep], y[keep]
@@ -303,7 +306,10 @@ def lbfgs(fun: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]], x0: np.nda
             go = ~(stalled | stuck)
             ids, x, f, g, s_hist, y_hist, rho, gamma, its, past = (
                 a[go] for a in (ids, x, f, g, s_hist, y_hist, rho, gamma, its, past))
-    stop(np.ones(ids.size, dtype=bool), "iteration_cap")
+    # The point after the last pass has not been checked against the gradient rule yet.
+    done = np.abs(g).max(1) <= gtol if ids.size else np.zeros(0, dtype=bool)
+    stop(done, "gradient")
+    stop(~done, "iteration_cap")
     return LbfgsResult(x=x_out, objective=f_out, gradient=g_out, iterations=it_out, status=status_out)
 
 
@@ -385,6 +391,8 @@ def _keep_best(result: LbfgsResult, names: tuple[str, ...], runs: Sequence[Run],
     f_best = float(objective[best])
     near = np.flatnonzero(objective <= f_best + max(SAME_MINIMUM_RTOL * abs(f_best), SAME_MINIMUM_ATOL))
     predictions = [predict(result.x[i]) for i in near]
+    if not all(math.isfinite(p) for p in predictions):
+        raise ArithmeticError("a start at the kept objective predicts a loss outside the float range")
     return Fit(
         names=names, theta=[float(v) for v in result.x[best]], objective=f_best,
         gradient_max=float(np.abs(result.gradient[best]).max()), iterations=int(result.iterations[best]),
