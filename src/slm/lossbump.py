@@ -1,26 +1,30 @@
 """The step ranges of bumps in a run's training loss, as chapter 9 of the protocol defines them.
 
-Olsson and colleagues (2022, doi:10.48550/arxiv.2209.11895) describe the bump
-that comes with the formation of induction heads as a period in which "the
-loss curve undergoes a period of visibly steeper improvement than the parts of
-the curve before and after", and read loss curves on a logarithmic axis of
-training tokens. Amendment 4 of the protocol turns that into a rule.
+Olsson and colleagues (2022, doi:10.48550/arxiv.2209.11895) list among the
+things that happen together at the formation of induction heads that "the
+loss curve undergoes a period of visibly steeper improvement than the parts
+of the curve before and after", and they plot the derivative of the loss
+with respect to the log of elapsed tokens. Amendment 4 of the protocol turns
+that into the rule below.
 
-The losses of the steps after the warmup are grouped into bins 0.05 decades
-of step wide, starting at the first step after the warmup. Each bin with at
-least 5 steps gives the median loss and the median of log10 step, and the
-standard error of that median from the bin's median absolute deviation. The
-steepness at each inner bin is the fall in median loss per decade of step
-between its two neighbors. A bump is a peak of the steepness that rises above
-the higher of the two lowest points on either side of it, its prominence, by
-at least 4 times the standard error of the difference between the peak and a
-point as noisy as it, and by at least a tenth of the steepness at the peak.
-Its step range runs over the bins around the peak whose steepness is above
-half the prominence, from the first step of the first bin to the last step of
-the last.
+The search window runs from the first step after the warmup to the last step
+whose cosine learning rate is still at least half its maximum. The losses in
+the window are grouped into bins 0.05 decades of step wide, starting at the
+first step of the window. Each bin with at least 5 steps gives the median
+loss, the median of log10 step and a standard error of that median: the
+larger of the bin's own, from its median absolute deviation, and a floor
+read from the scatter between bins. The steepness at each inner bin is the
+fall in median loss per decade of step between its two neighbors. A bump is
+a peak of positive steepness whose prominence is at least 5 times the square
+root of 2 times the standard error of the steepness at the peak, and at least
+a tenth of the steepness at the peak. Its step range runs over the bins
+around the peak whose steepness stays above the peak minus half the
+prominence, from the first step of the first bin to the last step of the last.
 
-Step k is the k-th optimizer step, counted from 1, and its loss is the one
-`Trainer.train_step` records for it, measured on the batch before the update.
+Step k is the kth optimizer step, counted from 1. Its loss is the one
+`Trainer.train_step` records for it, measured on the batch before the update,
+so on the weights after k - 1 updates, and it trains at
+`slm.train.learning_rate(k - 1)`.
 """
 
 from __future__ import annotations
@@ -32,13 +36,17 @@ import numpy as np
 
 BIN_DECADES = 0.05
 MIN_BIN_STEPS = 5
-PROMINENCE_SE = 4.0
+PROMINENCE_SE = 5.0
 PROMINENCE_FRACTION = 0.1
+WINDOW_LR_FRACTION = 0.5
 # The standard error of a median from the median absolute deviation under a
 # normal distribution: 1.4826 turns the deviation into a standard deviation
-# and 1.2533, the square root of pi over 2, is the median's extra spread.
+# and the square root of pi over 2, about 1.2533, is the median's extra spread.
 MAD_TO_SD = 1.4826
 MEDIAN_SE = math.sqrt(math.pi / 2)
+# Independent noise of standard deviation sigma in each bin median gives its
+# second differences a standard deviation of sigma times the square root of 6.
+SECOND_DIFFERENCE_SD = math.sqrt(6)
 
 
 @dataclass(frozen=True)
@@ -50,18 +58,29 @@ class Bins:
     last_step: np.ndarray
 
 
-def log_bins(losses: list[float], warmup_steps: int) -> Bins:
-    """The median loss of each bin of 0.05 decades after the warmup, with its standard error and its steps."""
+def search_window(total_steps: int, warmup_steps: int) -> tuple[int, int]:
+    """The first step after the warmup and the last step whose learning rate is at least half its maximum.
+
+    Step k trains at `slm.train.learning_rate(k - 1)`. That is the maximum at
+    step w + 1, and the cosine decay brings it to half the maximum once
+    (k - 1 - w) reaches half of (total_steps - w).
+    """
+    first = warmup_steps + 1
+    return first, first + (total_steps - warmup_steps) // 2
+
+
+def log_bins(losses: list[float], first_step: int, last_step: int) -> Bins:
+    """The median loss of each bin of 0.05 decades from the first step to the last, with its own standard error."""
     values = np.asarray(losses, dtype=float)
     if values.ndim != 1 or not np.all(np.isfinite(values)):
         raise ValueError("the losses must be one finite value per step")
-    steps = np.arange(1, len(values) + 1)
-    start = warmup_steps + 1
-    if start > len(values):
-        raise ValueError(f"the run has {len(values)} steps, none after a warmup of {warmup_steps}")
-    steps, values = steps[start - 1:], values[start - 1:]
+    if not 1 <= first_step < last_step <= len(values):
+        raise ValueError(f"the run has {len(values)} steps, so it holds no window from step {first_step} "
+                         f"to step {last_step}")
+    steps = np.arange(first_step, last_step + 1)
+    values = values[first_step - 1:last_step]
     x = np.log10(steps)
-    index = np.floor((x - math.log10(start)) / BIN_DECADES + 1e-9).astype(int)
+    index = np.floor((x - math.log10(first_step)) / BIN_DECADES + 1e-9).astype(int)
     rows = []
     for b in np.unique(index):
         mask = index == b
@@ -76,21 +95,42 @@ def log_bins(losses: list[float], warmup_steps: int) -> Bins:
     return Bins(*(np.array(c, dtype=float if i < 3 else int) for i, c in enumerate(cols)))
 
 
-def steepness(bins: Bins) -> tuple[np.ndarray, np.ndarray]:
-    """The fall in median loss per decade of step at each inner bin, and its standard error."""
+def between_bin_floor(loss: np.ndarray) -> float:
+    """The standard error of a bin median read from the scatter between bins.
+
+    The median absolute second difference of the bin medians, turned into a
+    standard deviation and divided by the square root of 6. Steps that share
+    a data shard, or noise that carries from step to step, move whole bins
+    together, which the spread inside a bin cannot see and this can.
+    """
+    if len(loss) < 3:
+        return 0.0
+    second = loss[2:] - 2 * loss[1:-1] + loss[:-2]
+    return MAD_TO_SD * float(np.median(np.abs(second - np.median(second)))) / SECOND_DIFFERENCE_SD
+
+
+def steepness(bins: Bins, floor: float) -> tuple[np.ndarray, np.ndarray]:
+    """The fall in median loss per decade of step at each inner bin, and its standard error.
+
+    The standard error is the root sum of squares of the two neighbors'
+    standard errors, each at least the floor, over the distance between their
+    median log10 steps.
+    """
     dx = bins.log_step[2:] - bins.log_step[:-2]
     fall = -(bins.loss[2:] - bins.loss[:-2]) / dx
-    se = np.sqrt(bins.se[2:] ** 2 + bins.se[:-2] ** 2) / dx
-    return fall, se
+    se = np.maximum(bins.se, floor)
+    return fall, np.sqrt(se[2:] ** 2 + se[:-2] ** 2) / dx
 
 
 def peak_prominences(values: np.ndarray) -> list[tuple[int, float]]:
-    """Each peak of the sequence with its prominence, as `scipy.signal.peak_prominences` defines it.
+    """Each peak of the sequence with its prominence.
 
     A peak is higher than the point before it and at least as high as the
-    point after it. On each side the search runs until a higher point or the
-    end, and the prominence is the peak minus the higher of the two lowest
-    points found.
+    point after it, so a flat top counts at its first point. On each side
+    the search runs until a higher point or the end, and the prominence is
+    the peak minus the higher of the two lowest points found. Without flat
+    tops this gives the peaks of `scipy.signal.find_peaks` and the
+    prominences of `scipy.signal.peak_prominences`.
     """
     out = []
     for k in range(1, len(values) - 1):
@@ -108,10 +148,11 @@ def peak_prominences(values: np.ndarray) -> list[tuple[int, float]]:
     return out
 
 
-def loss_bumps(losses: list[float], warmup_steps: int) -> list[dict]:
-    """Every bump in a run's training loss after the warmup, in step order, as chapter 9 defines it."""
-    bins = log_bins(losses, warmup_steps)
-    fall, se = steepness(bins)
+def loss_bumps(losses: list[float], first_step: int, last_step: int) -> list[dict]:
+    """Every bump in a run's training loss between two steps, in step order, as chapter 9 defines it."""
+    bins = log_bins(losses, first_step, last_step)
+    floor = between_bin_floor(bins.loss)
+    fall, se = steepness(bins, floor)
     bumps = []
     for k, prominence in peak_prominences(fall):
         noise = PROMINENCE_SE * math.sqrt(2) * float(se[k])
@@ -124,7 +165,7 @@ def loss_bumps(losses: list[float], warmup_steps: int) -> list[dict]:
         j = k
         while j < len(fall) - 1 and fall[j + 1] > half:
             j += 1
-        # fall[n] belongs to bin n + 1, the middle of the three it is read from.
+        # fall[n] is read from bins n and n + 2 and belongs to bin n + 1 between them.
         bumps.append({
             "from_step": int(bins.first_step[i + 1]),
             "to_step": int(bins.last_step[j + 1]),
@@ -132,5 +173,6 @@ def loss_bumps(losses: list[float], warmup_steps: int) -> list[dict]:
             "peak_fall_per_decade": float(fall[k]),
             "prominence_per_decade": prominence,
             "noise_threshold_per_decade": noise,
+            "between_bin_floor": floor,
         })
     return bumps

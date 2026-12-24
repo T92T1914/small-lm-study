@@ -89,9 +89,10 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     path = weights / f"step_{trainer.step:06d}.pt"
     record.append({"step": trainer.step, "file": path.name, "sha256": save_weights(trainer, path)})
     run = tmp_path / "train-run.json"
-    # A recorded loss of 3,000 steps with a fall of 0.15 nats planted at step 1,500.
+    # The weights come from a tiny run, and the recorded loss stands in for a run of 3,000 steps
+    # with a fall of 0.25 nats planted at step 700, inside the rule's window from step 112 to 1,556.
     s = np.arange(1, 3_001)
-    loss = 3.0 + 11.4 * s ** -0.3 - 0.15 / (1 + np.exp(-(np.log10(s) - np.log10(1_500)) / 0.04))
+    loss = 3.0 + 11.4 * s ** -0.3 - 0.25 / (1 + np.exp(-(np.log10(s) - np.log10(700)) / 0.04))
     loss = list(loss + np.random.default_rng(21).normal(0, 0.03, len(s)))
     run_doc = {"weights": record, "config": {"total_steps": 3_000, "warmup_frac": 0.0371}, "train_loss": loss}
     run.write_text(json.dumps(run_doc), encoding="utf-8")
@@ -111,15 +112,16 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
 
     assert doc["checked_against_run"] is True and doc["main_run_schedule"] is False
     bump = doc["loss_bump"]
-    assert bump["warmup_steps"] == 111 and bump["steps"] == 3_000
-    assert bump["bumps"] == lossbump.loss_bumps(loss, 111)
-    assert [b["from_step"] <= 1_500 <= b["to_step"] for b in bump["bumps"]] == [True]
-    assert bump["fastest_rise_overlaps_bump"] is False
+    assert bump["warmup_steps"] == 111 and bump["steps"] == 3_000 and bump["window"] == [112, 1_556]
+    assert bump["bumps"] == lossbump.loss_bumps(loss, 112, 1_556)
+    assert [b["from_step"] <= 700 <= b["to_step"] for b in bump["bumps"]] == [True]
+    # The fastest rise, from step 2 to 3, lies inside the warmup, where the rule sees nothing.
+    assert bump["fastest_rise_overlaps_bump"] is None
     assert doc["environment"]["device"] == "cpu" and doc["environment"]["peak_memory_bytes"] is None
     assert doc["environment"]["attention_probe"]["device"] == "cpu"
 
     def refused(entries, match, name):
-        run.write_text(json.dumps({"weights": entries}), encoding="utf-8")
+        run.write_text(json.dumps(dict(run_doc, weights=entries)), encoding="utf-8")
         with pytest.raises(SystemExit, match=match):
             mod.main(["scores", "--name", name, "--weights-dir", str(weights), "--run-results", str(run),
                       "--results-dir", str(out), "--sequences", "20", *SMALL])
@@ -128,11 +130,35 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     refused([dict(r, step=7) if r["step"] == 2 else r for r in record], "step_000002.pt", "b")
     refused(record + [{"step": 4, "file": "step_000004.pt", "sha256": "0" * 64}], "missing", "c")
     refused(record[1:], "not recorded", "d")
-    run.write_text(json.dumps(dict(run_doc, train_loss=loss[:100])), encoding="utf-8")
-    with pytest.raises(SystemExit, match="cannot be read for bumps: the run has 100 steps, none after a warmup of 111"):
-        mod.main(["scores", "--name", "e", "--weights-dir", str(weights), "--run-results", str(run),
-                  "--results-dir", str(out), "--sequences", "20", *SMALL])
+    for broken, match in ((dict(run_doc, train_loss=loss[:100]), "records 100 losses for 3000 steps"),
+                          ({"weights": record}, "has no training loss and schedule")):
+        run.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(SystemExit, match=match):
+            mod.main(["scores", "--name", "e", "--weights-dir", str(weights), "--run-results", str(run),
+                      "--results-dir", str(out), "--sequences", "20", *SMALL])
+        assert not (out / "induction-scores-e.json").exists()
     assert not (out / "induction-scores-a.json").exists()
+
+
+def test_the_overlap_of_the_fastest_rise_with_a_bump_counts_weights_after_updates():
+    mod = load_script()
+    s = np.arange(1, 3_001)
+    loss = list(3.0 + 11.4 * s ** -0.3 - 0.25 / (1 + np.exp(-(np.log10(s) - np.log10(700)) / 0.04)))
+    first, last = lossbump.search_window(3_000, 111)
+    (bump,) = lossbump.loss_bumps(loss, first, last)
+    a, b = bump["from_step"], bump["to_step"]
+
+    def overlaps(rise):
+        return mod.loss_bump_report(loss, 111, first, last, rise)["fastest_rise_overlaps_bump"]
+
+    # The loss of step a is measured on the weights after a - 1 updates.
+    assert overlaps({"from_step": a - 50, "to_step": a - 1, "per_step": 1.0}) is True
+    assert overlaps({"from_step": a - 50, "to_step": a - 2, "per_step": 1.0}) is False
+    assert overlaps({"from_step": b - 1, "to_step": b + 50, "per_step": 1.0}) is True
+    assert overlaps({"from_step": b, "to_step": b + 50, "per_step": 1.0}) is False
+    assert overlaps(None) is None
+    assert overlaps({"from_step": 2, "to_step": 3, "per_step": 1.0}) is None
+    assert overlaps({"from_step": 2_000, "to_step": 2_250, "per_step": 1.0}) is None
 
 
 def test_a_weight_file_named_for_another_step_is_refused(shards, tmp_path):
