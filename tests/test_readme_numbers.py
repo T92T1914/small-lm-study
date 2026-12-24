@@ -149,6 +149,8 @@ FIXED = [
     ("CUDA 13.2", "the CUDA build of the pinned torch, the cu132 index",
      lambda: throughput()["environment"]["cuda"] == "13.2" and throughput()["environment"]["torch"] == "2.15.0+cu132", 1),
     ("triton-windows 3.9", "a pinned version", lambda: lock_pin("triton-windows").startswith("3.9."), 1),
+    ("`lm_eval` 0.4.13", "the harness version amendment 3 pins",
+     lambda: lock_pin("lm_eval") == "0.4.13" and machine_block()["evaluation"]["harness"]["version"] == "0.4.13", 1),
     ("24 GB of memory", "the card's memory", None, 1),
     ("about 26 GB", "the downloaded shard sizes the two data cards record, 20.7 GB and 5.2 GB",
      lambda: round(doc_gigabytes("docs/data/fineweb.md") + doc_gigabytes("docs/data/fineweb-edu.md")) == 26, 1),
