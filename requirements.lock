@@ -10,10 +10,10 @@
 # triton-windows pairs with torch 2.15 at minor version 3.9, per the table in
 # https://github.com/triton-lang/triton-windows (read December 23, 2026).
 #
-# lm_eval 0.4.13 with its hf extra, the evaluation harness amendment 3 of the
-# protocol pins, and its dependencies were added on December 24, 2026, resolved
-# by pip with every earlier pin held as a constraint. pandas needs tzdata on
-# Windows only.
+# Amendment 3 of the protocol pins lm_eval 0.4.13 with its hf extra. It and
+# its dependencies were added on December 24, 2026, resolved by pip with every
+# earlier pin held as a constraint. pandas needs tzdata on Windows only.
+# colorama is pinned on every platform because sacrebleu requires it there.
 absl-py==2.5.1
 accelerate==1.16.0
 aiohappyeyeballs==2.7.1
@@ -28,7 +28,7 @@ chardet==6.0.0.post1
 charset-normalizer==3.5.3
 click==8.5.1
 cloudpickle==3.1.3
-colorama==0.4.6 ; sys_platform == "win32"
+colorama==0.4.6
 DataProperty==1.1.1
 datasets==5.2.0
 defusedxml==0.7.1
