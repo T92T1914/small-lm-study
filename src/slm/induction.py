@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterator
 
 import numpy as np
@@ -300,3 +301,88 @@ def h5_decision(scores: torch.Tensor, run: PatchingRun, *, layer: int = 1, min_s
     best = max(entered, key=lambda h: intervals[h].low)
     return H5Result(entered, level, intervals, best, intervals[best].low >= min_recovery)
 
+
+
+def load_weights(path: str | Path, device: str | torch.device = "cpu") -> tuple[GPT, int, dict]:
+    """A model in float32 from a bfloat16 weight file of the segment runner, the step it holds and the run's
+    training configuration.
+
+    The runner stores the tied output head once, under `wte.weight`, so
+    `lm_head.weight` is the only key the file may lack.
+    """
+    from slm.train import stored_config
+
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    model = GPT(GPTConfig(**stored_config(state["config"])["model"]))
+    missing, unexpected = model.load_state_dict({k: v.float() for k, v in state["model"].items()}, strict=False)
+    if unexpected or set(missing) != {"lm_head.weight"}:
+        raise ValueError(f"{path}: missing {sorted(missing)}, unexpected {sorted(unexpected)}")
+    return model.to(device).eval(), int(state["step"]), stored_config(state["config"])
+
+
+def fastest_rise(steps: list[int], values: list[float]) -> dict[str, float] | None:
+    """The interval between consecutive checkpoints where the value rises fastest per training step.
+
+    Checkpoints sit 50, 250 or 1,000 steps apart, and the last two of the main
+    run 865, so the rise is divided by the gap. None when no interval rises.
+    """
+    if len(steps) != len(values) or any(b <= a for a, b in zip(steps, steps[1:])):
+        raise ValueError("steps must rise and pair up with the values")
+    best = None
+    for (s0, v0), (s1, v1) in zip(zip(steps, values), zip(steps[1:], values[1:])):
+        rate = (v1 - v0) / (s1 - s0)
+        if rate > 0 and (best is None or rate > best["per_step"]):
+            best = {"from_step": s0, "to_step": s1, "per_step": rate}
+    return best
+
+
+def score_checkpoints(paths: list[Path], idx: torch.Tensor | None = None,
+                      device: str | torch.device = "cpu") -> list[dict]:
+    """Every head's induction score at each weight file, in step order.
+
+    A file must be named after the step it holds, as the segment runner names it.
+    """
+    from slm.train import sha256_file
+
+    out = []
+    for path in paths:
+        model, step, _ = load_weights(path, device)
+        if Path(path).name != f"step_{step:06d}.pt":
+            raise ValueError(f"{Path(path).name} holds step {step}")
+        scores = induction_scores(model, idx)
+        out.append({"step": step, "file": Path(path).name, "sha256": sha256_file(Path(path)),
+                    "scores": scores.tolist(), "summed": float(scores.sum())})
+        del model
+    out.sort(key=lambda e: e["step"])
+    if len({e["step"] for e in out}) != len(out):
+        raise ValueError("two weight files hold the same step")
+    return out
+
+
+def patching_report(run: PatchingRun, scores: torch.Tensor, result: H5Result, *,
+                    resamples: int = BOOTSTRAP_RESAMPLES, seed: int = BOOTSTRAP_SEED) -> dict:
+    """Each head's recovery ratio with its 95% interval, the logit ratio beside it, and the H5 decision."""
+    L, H = scores.shape
+    heads = []
+    for layer in range(L):
+        for head in range(H):
+            if torch.isnan(run.patched_logprob[layer, head]).any():
+                continue
+            lp = bootstrap_ratio_of_means(*run.recovery(layer, head), resamples=resamples, seed=seed)
+            lg = bootstrap_ratio_of_means(*run.recovery(layer, head, logit=True), resamples=resamples, seed=seed)
+            heads.append({"layer": layer, "head": head, "induction_score": float(scores[layer, head]),
+                          "ratio": lp.ratio, "low": lp.low, "high": lp.high,
+                          "logit_ratio": lg.ratio, "logit_low": lg.low, "logit_high": lg.high})
+    return {
+        "pairs": int(run.clean_logprob.numel()),
+        "clean_logprob": float(run.clean_logprob.mean()),
+        "corrupted_logprob": float(run.corrupted_logprob.mean()),
+        "clean_logit": float(run.clean_logit.mean()),
+        "corrupted_logit": float(run.corrupted_logit.mean()),
+        "heads": heads,
+        "h5": {
+            "entered": result.entered, "level": result.level, "best": result.best, "passed": result.passed,
+            "intervals": {str(h): {"ratio": i.ratio, "low": i.low, "high": i.high}
+                          for h, i in result.intervals.items()},
+        },
+    }
