@@ -7,7 +7,8 @@ hold enough data for every step. It takes the lock,
 trains from the last checkpoint, and saves a checkpoint and exits when the
 last step is done, when its time is up (110 minutes at most, inside the
 lock's two hours), as soon as a step ends after the user comes back, or at
-the first check after a named process starts (checked every 30 seconds). The
+the first check after a named process starts or another job writes a busy
+line that asks for quiet timing (checked every 30 seconds). The
 lock is freed whatever happens. When the checkpoint already holds the last
 step of this configuration, the script exits at once with 0 and checks
 nothing else and touches no lock. The exit code is 0 when the run finished,
@@ -36,7 +37,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from slm.envrecord import RESULTS_DIR, environment_record, platform_kind, write_results  # noqa: E402
 from slm.machine import (  # noqa: E402
-    LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, running_processes,
+    LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, quiet_timing_blocker, running_processes,
 )
 from slm.model import GPTConfig  # noqa: E402
 from slm.protocol import induction_checkpoint_steps, machine_block  # noqa: E402
@@ -71,6 +72,14 @@ def blocking_process(names: list[str]) -> str | None:
         return "the process list cannot be read"
     found = sorted({p.lower() for p in names} & running)
     return f"{', '.join(found)} is running" if found else None
+
+
+def segment_blocker(args) -> str | None:
+    """Why a running segment must save and stop: a named process, or another job's quiet timing."""
+    found = blocking_process(args.block_process)
+    if found or not args.lock_file:
+        return found
+    return quiet_timing_blocker(args.lock_file, args.job_name)
 
 
 def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
@@ -170,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         return NOT_STARTED
     # The stop rule starts its clock and its input watch before anything slow happens.
     stop = StopRule(max_seconds=args.max_minutes * 60, idle=idle_seconds if args.idle_minutes > 0 else None,
-                    blocked=lambda: blocking_process(args.block_process))
+                    blocked=lambda: segment_blocker(args))
     if args.lock_file:
         append_lock(args.lock_file, "busy", args.job_name, f"training segment {args.size} to step {args.steps}")
     try:
