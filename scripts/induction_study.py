@@ -6,7 +6,9 @@ repeated sequences, and writes `results/induction-scores-<name>.json` with the
 score of every head at every step, the summed score and the checkpoint
 interval where the summed score rises fastest per step. With `--run-results`
 the folder must hold exactly the files the run's results file lists, each
-with the recorded SHA-256 and step.
+with the recorded SHA-256 and step, and the file also gets the bumps in the
+run's training loss under amendment 4 of the protocol, with whether the
+fastest rise overlaps one.
 
 `patching` loads one weight file of the two layer attention only model,
 computes its induction scores, patches each head alone from the clean into
@@ -30,8 +32,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import torch  # noqa: E402
 
 from slm import induction as ind  # noqa: E402
+from slm import lossbump  # noqa: E402
 from slm.envrecord import RESULTS_DIR, detect_attention_backend, environment_record, write_results  # noqa: E402
-from slm.train import sha256_file  # noqa: E402
+from slm.train import TrainConfig, sha256_file  # noqa: E402
 
 SCORE_DEFAULTS = {"sequences": ind.SCORE_SEQUENCES, "half": ind.HALF, "low": ind.TOKEN_LOW, "high": ind.TOKEN_HIGH}
 PATCHING_DEFAULTS = {**SCORE_DEFAULTS, "pairs": ind.PATCHING_PAIRS, "resamples": ind.BOOTSTRAP_RESAMPLES}
@@ -67,7 +70,18 @@ def finish_environment(environment: dict, device: str) -> dict:
     return environment
 
 
-def check_against_record(entries: list[dict], run_results: Path) -> None:
+def loss_bump_report(run: dict, rise: dict | None) -> dict:
+    """The bumps in a run's recorded training loss after its warmup, and whether the fastest rise overlaps one."""
+    config = run["config"]
+    warmup = TrainConfig(total_steps=config["total_steps"], warmup_frac=config["warmup_frac"]).warmup_steps
+    bumps = lossbump.loss_bumps(run["train_loss"], warmup)
+    overlaps = None if rise is None else any(
+        b["from_step"] <= rise["to_step"] and rise["from_step"] <= b["to_step"] for b in bumps)
+    return {"warmup_steps": warmup, "steps": len(run["train_loss"]), "bumps": bumps,
+            "fastest_rise_overlaps_bump": overlaps}
+
+
+def check_against_record(entries: list[dict], run_results: Path) -> dict:
     doc = json.loads(Path(run_results).read_text(encoding="utf-8"))
     want = {w["file"]: w for w in doc["weights"]}
     have = {e["file"]: e for e in entries}
@@ -77,6 +91,7 @@ def check_against_record(entries: list[dict], run_results: Path) -> None:
     wrong = [f for f in have if want[f]["sha256"] != have[f]["sha256"] or want[f]["step"] != have[f]["step"]]
     if wrong:
         raise SystemExit(f"these files do not match the run's record: {sorted(wrong)}")
+    return doc
 
 
 def run_scores(args) -> Path:
@@ -90,8 +105,12 @@ def run_scores(args) -> Path:
         entries = ind.score_checkpoints(paths, idx, args.device)
     except ValueError as exc:
         raise SystemExit(str(exc))
-    if args.run_results:
-        check_against_record(entries, args.run_results)
+    run = check_against_record(entries, args.run_results) if args.run_results else None
+    rise = ind.fastest_rise([e["step"] for e in entries], [e["summed"] for e in entries])
+    try:
+        bumps = loss_bump_report(run, rise) if run is not None else None
+    except ValueError as exc:
+        raise SystemExit(f"the run's training loss cannot be read for bumps: {exc}") from exc
     chosen = settings(args, SCORE_DEFAULTS)
     payload = {
         "kind": "induction_scores",
@@ -100,7 +119,8 @@ def run_scores(args) -> Path:
         "checked_against_run": args.run_results is not None,
         "main_run_schedule": len(entries) == MAIN_RUN_CHECKPOINTS,
         "checkpoints": entries,
-        "fastest_rise": ind.fastest_rise([e["step"] for e in entries], [e["summed"] for e in entries]),
+        "fastest_rise": rise,
+        "loss_bump": bumps,
     }
     environment = finish_environment(environment, args.device)
     return write_results(f"induction-scores-{args.name}", payload, environment=environment,

@@ -9,6 +9,7 @@ import torch
 
 import induction_circuit as circuit
 from slm import induction as ind
+from slm import lossbump
 from slm.data.shards import write_shard
 from slm.envrecord import validate_results
 from slm.protocol import protocol_errors
@@ -88,7 +89,12 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     path = weights / f"step_{trainer.step:06d}.pt"
     record.append({"step": trainer.step, "file": path.name, "sha256": save_weights(trainer, path)})
     run = tmp_path / "train-run.json"
-    run.write_text(json.dumps({"weights": record}), encoding="utf-8")
+    # A recorded loss of 3,000 steps with a fall of 0.15 nats planted at step 1,500.
+    s = np.arange(1, 3_001)
+    loss = 3.0 + 11.4 * s ** -0.3 - 0.15 / (1 + np.exp(-(np.log10(s) - np.log10(1_500)) / 0.04))
+    loss = list(loss + np.random.default_rng(21).normal(0, 0.03, len(s)))
+    run_doc = {"weights": record, "config": {"total_steps": 3_000, "warmup_frac": 0.0371}, "train_loss": loss}
+    run.write_text(json.dumps(run_doc), encoding="utf-8")
 
     mod = load_script()
     out = tmp_path / "results"
@@ -104,6 +110,11 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     assert doc["settings"]["settings_follow_protocol"] is False and doc["settings"]["sequences"] == 20
 
     assert doc["checked_against_run"] is True and doc["main_run_schedule"] is False
+    bump = doc["loss_bump"]
+    assert bump["warmup_steps"] == 111 and bump["steps"] == 3_000
+    assert bump["bumps"] == lossbump.loss_bumps(loss, 111)
+    assert [b["from_step"] <= 1_500 <= b["to_step"] for b in bump["bumps"]] == [True]
+    assert bump["fastest_rise_overlaps_bump"] is False
     assert doc["environment"]["device"] == "cpu" and doc["environment"]["peak_memory_bytes"] is None
     assert doc["environment"]["attention_probe"]["device"] == "cpu"
 
@@ -117,6 +128,10 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     refused([dict(r, step=7) if r["step"] == 2 else r for r in record], "step_000002.pt", "b")
     refused(record + [{"step": 4, "file": "step_000004.pt", "sha256": "0" * 64}], "missing", "c")
     refused(record[1:], "not recorded", "d")
+    run.write_text(json.dumps(dict(run_doc, train_loss=loss[:100])), encoding="utf-8")
+    with pytest.raises(SystemExit, match="cannot be read for bumps: the run has 100 steps, none after a warmup of 111"):
+        mod.main(["scores", "--name", "e", "--weights-dir", str(weights), "--run-results", str(run),
+                  "--results-dir", str(out), "--sequences", "20", *SMALL])
     assert not (out / "induction-scores-a.json").exists()
 
 
