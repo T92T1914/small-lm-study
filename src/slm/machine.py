@@ -7,6 +7,11 @@ free line says busy within the last two hours. A job named in `defer_to`
 that wrote a waiting line not yet followed by its own busy or free line is
 waiting first, and the run defers to it. Lines are only ever appended.
 
+Another job's busy line whose note says `quiet timing` asks for a quiet
+machine. A run that is already training saves and steps aside for it as it
+does for a game, until that job frees the lock or 20 minutes have passed
+since the line was written, whichever comes first.
+
 Idle time comes from the system's last input time and nothing else. On
 Windows that is GetLastInputInfo. Elsewhere it is unavailable, and a run
 that requires idle time refuses to start.
@@ -24,6 +29,8 @@ from pathlib import Path
 from typing import Iterable
 
 LOCK_HOURS = 2
+QUIET_TIMING_MINUTES = 20
+QUIET_TIMING = "quiet timing"
 _NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
@@ -32,6 +39,7 @@ class LockLine:
     state: str
     job: str
     when: datetime
+    note: str = ""
 
 
 def parse_lock(text: str) -> list[LockLine]:
@@ -44,7 +52,7 @@ def parse_lock(text: str) -> list[LockLine]:
             when = datetime.strptime(f"{parts[2]} {parts[3]}", "%Y-%m-%d %H:%M")
         except ValueError:
             continue
-        out.append(LockLine(parts[0], parts[1], when))
+        out.append(LockLine(parts[0], parts[1], when, " ".join(parts[4:])))
     return out
 
 
@@ -69,6 +77,26 @@ def lock_blocker(lock: Path, me: str, defer_to: Iterable[str] = (), now: datetim
         line = queued.get(job)
         if line and job != me and now - line.when < recent:
             return f"{job} has been waiting since {line.when:%H:%M}"
+    return None
+
+
+def quiet_timing_blocker(lock: Path, me: str, now: datetime | None = None) -> str | None:
+    """Why a running job must step aside for another job's quiet timing, or None.
+
+    It counts only that job's latest busy or free line, so a free line ends
+    the turn, and only for the first 20 minutes after the line was written.
+    """
+    if not lock.exists():
+        return None
+    now = now or datetime.now()
+    held: dict[str, LockLine] = {}
+    for line in parse_lock(lock.read_text(encoding="utf-8", errors="replace")):
+        if line.state != "waiting":
+            held[line.job] = line
+    for job, line in held.items():
+        if (job != me and line.state == "busy" and QUIET_TIMING in line.note.lower()
+                and timedelta(0) <= now - line.when < timedelta(minutes=QUIET_TIMING_MINUTES)):
+            return f"{job} asked for quiet timing at {line.when:%H:%M}"
     return None
 
 

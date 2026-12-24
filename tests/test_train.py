@@ -162,6 +162,56 @@ def test_lock_rules(tmp_path):
         ("busy", "me"), ("free", "me")]
 
 
+def test_quiet_timing_rules(tmp_path):
+    from slm.machine import quiet_timing_blocker
+
+    lock = tmp_path / "heavy.lock"
+    now = datetime(2026, 12, 24, 15, 0)
+    assert quiet_timing_blocker(lock, "me", now=now) is None
+    lock.write_text("busy me 2026-12-24 14:30 CST training segment S1 to step 1158\n"
+                    "waiting timer 2026-12-24 14:50 CST quiet timing of the decode step\n", encoding="utf-8")
+    assert quiet_timing_blocker(lock, "me", now=now) is None  # a waiting line asks for nothing yet
+    lock.write_text(lock.read_text(encoding="utf-8")
+                    + "busy timer 2026-12-24 14:50 CST Quiet Timing of the decode step, 1 process\n", encoding="utf-8")
+    assert quiet_timing_blocker(lock, "me", now=now) == "timer asked for quiet timing at 14:50"
+    assert quiet_timing_blocker(lock, "timer", now=now) is None  # never for its own line
+    assert quiet_timing_blocker(lock, "me", now=datetime(2026, 12, 24, 15, 9, 59)) is not None
+    assert quiet_timing_blocker(lock, "me", now=datetime(2026, 12, 24, 15, 10)) is None  # 20 minutes have passed
+    freed = lock.read_text(encoding="utf-8") + "free timer 2026-12-24 14:56 CST timing done\n"
+    lock.write_text(freed, encoding="utf-8")
+    assert quiet_timing_blocker(lock, "me", now=now) is None
+    lock.write_text(freed + "busy other 2026-12-24 14:58 CST card checks, 4 processes\n", encoding="utf-8")
+    assert quiet_timing_blocker(lock, "me", now=now) is None  # an ordinary busy line does not stop a running segment
+
+
+def test_a_quiet_timing_line_stops_a_running_segment_and_the_next_start(shards, tmp_path, big_shard, capsys):
+    import argparse
+
+    mod = load_script()
+    lock = tmp_path / "heavy.lock"
+    args = argparse.Namespace(block_process=[], lock_file=lock, job_name="small-lm-study")
+    assert mod.segment_blocker(args) is None
+    lock.write_text(f"busy small-lm-study {datetime.now():%Y-%m-%d %H:%M} CST training segment S1 to step 1158\n"
+                    f"busy timer {datetime.now():%Y-%m-%d %H:%M} CST quiet timing of the kernels\n", encoding="utf-8")
+    clock = iter(range(0, 1000, 20))
+    stop = StopRule(max_seconds=1e9, blocked=lambda: mod.segment_blocker(args), blocked_every=30,
+                    clock=lambda: next(clock))
+    t = Trainer(tiny_cfg(), shards, device="cpu")
+    why = run_segment(t, tmp_path / "c.pt", stop, log=lambda s: None)
+    assert why.startswith("timer asked for quiet timing at ")
+    assert t.step == 2 and (tmp_path / "c.pt").exists()  # the first check comes 40 seconds in on the fake clock
+    # A game still wins, and without a lock file only the game counts.
+    mod.running_processes = lambda: {"game.exe"}
+    assert mod.segment_blocker(argparse.Namespace(block_process=["Game.exe"], lock_file=lock,
+                                                  job_name="small-lm-study")) == "game.exe is running"
+    assert mod.segment_blocker(argparse.Namespace(block_process=[], lock_file=None, job_name="x")) is None
+    # Once the segment has freed its own line, the next start of the task waits while the quiet timing line holds.
+    lock.write_text(lock.read_text(encoding="utf-8")
+                    + f"free small-lm-study {datetime.now():%Y-%m-%d %H:%M} CST training segment done\n", encoding="utf-8")
+    assert run_script(mod, tmp_path, big_shard, "--lock-file", str(lock), "--idle-minutes", "0") == mod.NOT_STARTED
+    assert "timer holds the lock" in capsys.readouterr().out
+
+
 def load_script():
     spec = importlib.util.spec_from_file_location("train_script", REPO_ROOT / "scripts" / "train.py")
     mod = importlib.util.module_from_spec(spec)
