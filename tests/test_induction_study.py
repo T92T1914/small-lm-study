@@ -142,6 +142,23 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     assert not (out / "induction-scores-a.json").exists()
 
 
+def test_a_run_whose_losses_cannot_be_read_is_refused_before_any_checkpoint_is_scored(tmp_path, monkeypatch):
+    mod = load_script()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    run = tmp_path / "train-run.json"
+    run.write_text(json.dumps({"weights": [], "config": {"total_steps": 3_000, "warmup_frac": 0.0371},
+                               "train_loss": [float("nan")] * 3_000}), encoding="utf-8")
+
+    def scored(*args, **kwargs):
+        raise AssertionError("a checkpoint was scored before the losses were read")
+
+    monkeypatch.setattr(mod.ind, "score_checkpoints", scored)
+    with pytest.raises(SystemExit, match="cannot be read for bumps"):
+        mod.main(["scores", "--name", "e", "--weights-dir", str(weights), "--run-results", str(run),
+                  "--results-dir", str(tmp_path / "results"), "--sequences", "20", *SMALL])
+
+
 def test_the_overlap_of_the_fastest_rise_with_a_bump_counts_weights_after_updates():
     mod = load_script()
     s = np.arange(1, 3_001)

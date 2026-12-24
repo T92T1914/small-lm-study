@@ -7,10 +7,10 @@ of the curve before and after", and they plot the derivative of the loss
 with respect to the log of elapsed tokens. Amendment 4 of the protocol turns
 that into the rule below.
 
-The search window runs from the first step after the warmup to the last step
-whose cosine learning rate is still at least a tenth of its maximum. The losses in
-the window are grouped into bins 0.05 decades of step wide, starting at the
-first step of the window. Each bin with at least 5 steps gives the median
+The search window runs from the first step after the warmup to the last
+step whose cosine learning rate is still at least a tenth of its maximum.
+The losses in the window are grouped into bins 0.05 decades of step wide,
+starting at the first step of the window. Each bin with at least 5 steps gives the median
 loss, the median of log10 step and a standard error of that median: the
 larger of the bin's own, from its median absolute deviation, and a floor
 read from the scatter between bins. The steepness at each inner bin is the
