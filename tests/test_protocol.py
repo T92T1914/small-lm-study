@@ -313,3 +313,78 @@ def test_an_unreadable_committed_block_reads_as_no_block(monkeypatch):
     for stdout in (b"\xff\xfe", b"# Study protocol\n\nNo block here.\n"):
         monkeypatch.setattr(protocol.subprocess, "run", lambda *a, stdout=stdout, **k: SimpleNamespace(stdout=stdout))
         assert machine_block_at("a" * 40) is None
+
+
+def test_power_table_reaches_its_power_in_an_exact_calculation():
+    """Amendment 5: the one seed column against the exact power of the paired z test it plans."""
+    rows = re.findall(r"^\| ([^|]+) \| ([\d,]+) \| (0\.\d+) \| ([\d.]+) points \|", PROTOCOL_PATH.read_text(encoding="utf-8"), re.M)
+    assert len(rows) == 8
+    for name, n, p, one in rows:
+        n, p, d = int(n.replace(",", "")), float(p), float(one) / 100
+        b, c, prob = power.paired_count_distribution(n, p + d / 2, p - d / 2, 0.5)
+        # The window spans 12 standard deviations of each count, so what it leaves out is far below 1e-9. Log factorials near 82,000 in float64 leave
+        # about 2e-11 of rounding in the sum, so 1e-9 tests the window and not the rounding.
+        assert prob.sum() == pytest.approx(1.0, abs=1e-9), name
+        assert 0.795 <= power.exact_paired_power(n, p + d / 2, p - d / 2, 0.5) <= 0.81, name
+
+
+def test_exact_power_matches_a_brute_force_enumeration():
+    from math import comb, sqrt
+    from statistics import NormalDist
+
+    n, p1, p2, rho = 14, 0.6, 0.35, 0.3
+    a, b = p1 * (1 - p1), p2 * (1 - p2)
+    p11 = p1 * p2 + rho * sqrt(a * b)
+    cells = [p11, p1 - p11, p2 - p11, 1 - p1 - p2 + p11]
+    z = NormalDist().inv_cdf(0.975)
+    want = 0.0
+    for n11 in range(n + 1):
+        for n10 in range(n + 1 - n11):
+            for n01 in range(n + 1 - n11 - n10):
+                n00 = n - n11 - n10 - n01
+                diffs = [1] * n10 + [-1] * n01 + [0] * (n11 + n00)
+                mean = sum(diffs) / n
+                var = sum((x - mean) ** 2 for x in diffs) / (n - 1)
+                if var > 0 and abs(mean) / sqrt(var / n) > z:
+                    want += (comb(n, n11) * comb(n - n11, n10) * comb(n - n11 - n10, n01)
+                             * cells[0] ** n11 * cells[1] ** n10 * cells[2] ** n01 * cells[3] ** n00)
+    assert power.exact_paired_power(n, p1, p2, rho) == pytest.approx(want, rel=1e-12)
+    with pytest.raises(ValueError):
+        power.paired_count_distribution(100, 0.9, 0.1, 0.9)  # no joint distribution has these
+
+
+def test_amendment_5_pins_the_software_of_the_lock_file_and_the_coupled_fit(block):
+    lock = (REPO_ROOT / "requirements.lock").read_text(encoding="utf-8")
+    assert block["long_run_software"] == {
+        "torch": re.search(r"^torch==([^\s;]+)", lock, re.M).group(1),
+        "triton_windows": re.search(r"^triton-windows==([^\s;]+)", lock, re.M).group(1),
+    }
+    assert block["long_run_software"]["torch"] == "2.15.0"
+    assert block["coupled_fit"] == {"k_values": [0.31, 0.38, 0.45]}
+
+
+PINNED = {"long_run_software": {"torch": "2.15.0", "triton_windows": "3.9.0.post30"}}
+
+
+def _software_doc(torch_version="2.15.0+cu132", triton="3.9.0.post30", device="cuda"):
+    doc = _training_doc(device=device)
+    for record in [doc["environment"]] + [s["environment"] for s in doc["segments"]]:
+        record.update(torch=torch_version, triton=triton)
+    return doc
+
+
+def test_a_training_run_on_the_card_must_use_the_pinned_software():
+    from slm.protocol import base_version, software_errors
+
+    assert base_version("2.15.0+cu132") == "2.15.0" and base_version(None) is None
+    assert software_errors(_software_doc(), block=PINNED) == []
+    doc = _software_doc()
+    doc["segments"][1]["environment"]["torch"] = "2.16.0+cu132"
+    assert software_errors(doc, block=PINNED) == ["segment 1 used torch '2.16.0+cu132', the protocol requires '2.15.0'"]
+    assert software_errors(_software_doc(triton="3.10.0"), block=PINNED) == [
+        f"{where} used triton '3.10.0', the protocol requires '3.9.0.post30'"
+        for where in ("environment", "segment 0", "segment 1")]
+    assert software_errors(_software_doc(torch_version="2.16.0", device="cpu"), block=PINNED) == []
+    assert software_errors({"kind": "throughput", "environment": {"device": "cuda", "torch": "2.16.0"}}, block=PINNED) == []
+    assert software_errors(_software_doc()) == []  # against the committed protocol
+

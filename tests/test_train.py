@@ -300,6 +300,26 @@ def test_the_script_refuses_a_run_on_the_card_outside_the_protocol_platform(tmp_
     assert "may not exceed 110" in capsys.readouterr().out
 
 
+def test_the_script_refuses_a_run_on_the_card_with_other_software(tmp_path, big_shard, monkeypatch, capsys):
+    mod = load_script()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(mod, "platform_kind", lambda: "native-windows")
+    monkeypatch.setattr(mod, "installed_triton", lambda: "3.9.0.post30")
+    monkeypatch.setattr(torch, "__version__", "2.16.0+cu132")
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "0") == mod.NOT_STARTED
+    assert "has torch 2.16.0 and the protocol's amendment 5 requires 2.15.0" in capsys.readouterr().out
+    monkeypatch.setattr(torch, "__version__", "2.15.0+cu132")
+    monkeypatch.setattr(mod, "installed_triton", lambda: None)
+    assert run_script(mod, tmp_path, big_shard, "--idle-minutes", "0") == mod.NOT_STARTED
+    assert "has triton-windows None and the protocol's amendment 5 requires 3.9.0.post30" in capsys.readouterr().out
+    # With the pinned pair the next rule is the one that refuses.
+    monkeypatch.setattr(mod, "installed_triton", lambda: "3.9.0.post30")
+    assert mod.main(["--size", "S1", "--steps", "2", "--shards", str(big_shard), "--checkpoint",
+                     str(tmp_path / "c.pt"), "--idle-minutes", "0"]) == mod.NOT_STARTED
+    assert "hold 36 micro batches and the run needs 64" in capsys.readouterr().out
+    assert not (tmp_path / "c.pt").exists()
+
+
 def test_the_script_refuses_too_little_data_and_too_long_a_segment(tmp_path, big_shard, capsys):
     mod = load_script()
     assert mod.main(["--size", "S1", "--steps", "2", "--shards", str(big_shard), "--checkpoint",
