@@ -16,8 +16,8 @@ on the four runs at 20 tokens per parameter, and writes
 `results/scaling-prediction-<name>.json`. It refuses to write when the kept
 start of any fit has not converged.
 
-`--grid-stride` keeps one start in every k of each grid and `--max-iter` lowers
-the cap on steps for each start. Both exist for tests. A results file says
+`--grid-stride` keeps one start in every k of each grid and `--max-iter`
+lowers the cap on passes for each start. Both exist for tests. A results file says
 whether its settings are the ones the protocol fixes.
 """
 
@@ -179,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             "primary_starts": len(primary_grid), "secondary_starts": len(compute_grid),
             "gtol": sc.GTOL, "stall_iters": sc.STALL_ITERS, "stall_rtol": sc.STALL_RTOL,
             "max_iter": args.max_iter, "memory": sc.MEMORY, "armijo_c1": sc.ARMIJO_C1,
-            "max_halvings": sc.MAX_HALVINGS, "curvature_tol": sc.CURVATURE_TOL, "seed_z": sc.SEED_Z,
+            "max_halvings": sc.MAX_HALVINGS, "curvature_tolerance": sc.CURVATURE_TOL, "seed_z": sc.SEED_Z,
             "settings_follow_protocol": args.grid_stride == 1 and args.max_iter == sc.MAX_ITER,
         },
         "sweep_runs": sweep,

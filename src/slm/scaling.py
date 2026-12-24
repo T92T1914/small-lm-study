@@ -12,17 +12,16 @@ Huber loss with delta 1e-3 between that and the observed log loss, summed
 over the runs. It is minimized by L-BFGS from each of the 4,500 points of
 the protocol's grid, and the fit with the lowest objective is kept.
 
-The objective is summed, not averaged, and every start runs until its
-gradient vanishes, its objective stops moving relative to its own value or
-no step lowers it. Besiroglu and colleagues (2024, doi:10.48550/arxiv.2404.10102,
-section 3) report that Hoffmann and colleagues averaged the Huber loss over
-their runs, and that the loss scale this gave their L-BFGS-B minimizer ended
-the original fit before it converged. The stall rule here is relative, so the
-objective's scale cannot end a start early.
+The objective is summed, not averaged, and every start runs until it meets
+one of the stopping rules below or reaches the cap on passes. Besiroglu and colleagues (2024, doi:10.48550/arxiv.2404.10102,
+section 3) report that Hoffmann and colleagues averaged the Huber loss
+over their runs, and that the loss scale this gave their L-BFGS-B
+minimizer ended the original fit before it converged. The stall rule here
+is relative, so the objective's scale cannot end a start early.
 
 L-BFGS runs on all starts at once as independent problems, each with its
-own history, step and line search, so NumPy works on every running start in
-one array operation. Each step is the two loop recursion of Nocedal and Wright (2006, algorithm 7.4)
+own history, step and line search, so NumPy moves every running start in
+the same array operations. Each step is the two loop recursion of Nocedal and Wright (2006, algorithm 7.4)
 with a backtracking line search under the Armijo condition. A pair (s, y)
 enters a start's history only when s . y exceeds 1e-10 times |s| |y|, so the
 inverse Hessian estimate stays positive definite without a Wolfe line search.
@@ -366,9 +365,9 @@ class Fit:
         named = dict(zip(self.names, self.theta))
         out = {name: value for name, value in named.items()}
         if "a" in named:
-            out.update(A=math.exp(named["a"]), B=math.exp(named["b"]), E=math.exp(named["e"]))
+            out.update(A=_exp(named["a"]), B=_exp(named["b"]), E=_exp(named["e"]))
         else:
-            out.update(K=math.exp(named["k"]), E=math.exp(named["e"]))
+            out.update(K=_exp(named["k"]), E=_exp(named["e"]))
         return out
 
     def to_dict(self) -> dict:

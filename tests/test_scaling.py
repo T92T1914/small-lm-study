@@ -125,12 +125,9 @@ def test_lbfgs_solves_each_row_as_its_own_problem():
         assert alone.iterations[0] == together.iterations[i]
 
 
-def test_lbfgs_reaches_the_minimum_torch_finds():
-    runs = sweep_runs(noise=0.003, seed=6)
-    start = np.array([[5.0, 5.0, 0.5, 0.5, 0.5]])
-    ours = sc.lbfgs(lambda th: sc.primary_objective(th, runs), start)
-
-    x = torch.tensor(start[0], dtype=torch.float64, requires_grad=True)
+def torch_lbfgs(runs, start):
+    """torch.optim.LBFGS with a strong Wolfe line search on the same objective, from one start."""
+    x = torch.tensor(start, dtype=torch.float64, requires_grad=True)
     log_n = torch.tensor([math.log(r.n) for r in runs], dtype=torch.float64)
     log_d = torch.tensor([math.log(r.d) for r in runs], dtype=torch.float64)
     log_l = torch.tensor([math.log(r.loss) for r in runs], dtype=torch.float64)
@@ -145,12 +142,26 @@ def test_lbfgs_reaches_the_minimum_torch_finds():
         return loss
 
     opt.step(closure)
-    theirs = float(closure().detach())
+    return float(closure().detach()), x.detach().numpy()
+
+
+@pytest.mark.parametrize("noise, start", [
+    (0.0, [6.31, 5.72, 0.575, 0.36, 0.26]),  # near the truth: a = 6.007, b = 6.018, e = 0.525
+    (0.003, [5.0, 5.0, 0.5, 0.5, 0.5]),
+])
+def test_lbfgs_goes_at_least_as_low_as_torch(noise, start):
+    # torch.optim.LBFGS with a strong Wolfe search is the reference. It often
+    # stops higher on this objective: near the truth it ended at 2.6e-7 on
+    # Windows, and from the far start on CI's Linux runner at 1.77e-5 where
+    # this optimizer ended at 7.5e-6.
+    runs = sweep_runs(noise=noise, seed=6)
+    ours = sc.lbfgs(sc.primary_objective_fn(runs), np.array([start]))
+    theirs, _ = torch_lbfgs(runs, start)
     assert ours.converged()[0]
-    assert ours.objective[0] == pytest.approx(theirs, rel=1e-6)
-    p_ours = sc.primary_predict(ours.x[0], sc.MAIN_RUN_N, sc.MAIN_RUN_D)
-    p_theirs = sc.primary_predict(x.detach().numpy(), sc.MAIN_RUN_N, sc.MAIN_RUN_D)
-    assert p_ours == pytest.approx(p_theirs, abs=1e-6)
+    assert ours.objective[0] <= theirs * (1 + 1e-6) + 1e-30
+    if noise == 0.0:
+        want = true_loss(sc.MAIN_RUN_N, sc.MAIN_RUN_D)
+        assert sc.primary_predict(ours.x[0], sc.MAIN_RUN_N, sc.MAIN_RUN_D) == pytest.approx(want, abs=1e-9)
 
 
 def test_a_start_at_the_iteration_cap_has_not_converged():
@@ -382,6 +393,17 @@ def test_the_script_writes_nothing_when_a_kept_start_has_not_converged(script, c
     with pytest.raises(SystemExit, match="did not converge, so no prediction is written: primary"):
         script.main([*map(str, paths), "--results-dir", str(out), "--grid-stride", "30", "--max-iter", "1"])
     assert not out.exists()
+
+
+def test_the_script_turns_a_prediction_out_of_range_into_a_refusal(script, committed_env, tmp_path, monkeypatch):
+    def overflow(*args, **kwargs):
+        raise ArithmeticError("a start at the kept objective predicts a loss outside the float range")
+
+    monkeypatch.setattr(script.sc, "fit_primary", overflow)
+    paths = write_runs(tmp_path, committed_env)
+    with pytest.raises(SystemExit, match="no prediction is written: a start at the kept objective"):
+        script.main([*map(str, paths), "--results-dir", str(tmp_path / "results")])
+    assert not (tmp_path / "results").exists()
 
 
 def test_the_script_refuses_missing_seeds_and_duplicates(script, committed_env, tmp_path):
