@@ -162,6 +162,16 @@ def test_lock_rules(tmp_path):
         ("busy", "me"), ("free", "me")]
 
 
+def test_a_waiting_line_holds_for_45_minutes_unless_renewed(tmp_path):
+    lock = tmp_path / "heavy.lock"
+    lock.write_text("waiting first 2026-12-24 14:00 CST tests\n", encoding="utf-8")
+    assert "first has been waiting since 14:00" in lock_blocker(lock, "me", defer_to=["first"], now=datetime(2026, 12, 24, 14, 44))
+    assert lock_blocker(lock, "me", defer_to=["first"], now=datetime(2026, 12, 24, 14, 45)) is None
+    lock.write_text(lock.read_text(encoding="utf-8") + "waiting first 2026-12-24 14:40 CST tests again\n", encoding="utf-8")
+    assert "first has been waiting since 14:40" in lock_blocker(lock, "me", defer_to=["first"], now=datetime(2026, 12, 24, 15, 0))
+    assert lock_blocker(lock, "me", defer_to=["first"], now=datetime(2026, 12, 24, 15, 25)) is None
+
+
 def test_quiet_timing_rules(tmp_path):
     from slm.machine import quiet_timing_blocker
 
