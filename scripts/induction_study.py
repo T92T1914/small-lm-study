@@ -1,0 +1,171 @@
+"""Run the measurements of the protocol's chapter 9 on saved weights and write results files.
+
+`scores` loads every bfloat16 weight file in a folder, as the segment runner
+saves them, computes each head's induction score on the protocol's 200
+repeated sequences, and writes `results/induction-scores-<name>.json` with the
+score of every head at every step, the summed score and the checkpoint
+interval where the summed score rises fastest per step. With `--run-results`
+the folder must hold exactly the files the run's results file lists, each
+with the recorded SHA-256 and step.
+
+`patching` loads one weight file of the two layer attention only model,
+computes its induction scores, patches each head alone from the clean into
+the corrupted run over the protocol's 500 pairs, and writes
+`results/patching-<name>.json` with every head's recovery ratio and its 95%
+interval, the logit ratio beside it and the H5 decision.
+
+The options that change sequence counts, lengths or token ranges exist for
+tests. A results file says whether its settings, and for `patching` its
+weights, are the ones the protocol fixes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import torch  # noqa: E402
+
+from slm import induction as ind  # noqa: E402
+from slm.envrecord import RESULTS_DIR, detect_attention_backend, environment_record, write_results  # noqa: E402
+from slm.train import sha256_file  # noqa: E402
+
+SCORE_DEFAULTS = {"sequences": ind.SCORE_SEQUENCES, "half": ind.HALF, "low": ind.TOKEN_LOW, "high": ind.TOKEN_HIGH}
+PATCHING_DEFAULTS = {**SCORE_DEFAULTS, "pairs": ind.PATCHING_PAIRS, "resamples": ind.BOOTSTRAP_RESAMPLES}
+MAIN_RUN_CHECKPOINTS = 82
+# Chapter 9's model: 1B tokens at 524,288 per step is 1,908 steps, with seed 0.
+ATTENTION_ONLY_RUN = {"seed": 0, "total_steps": 1_908, "batch_tokens": 524_288}
+SHAPE_KEYS = ("n_layer", "n_head", "n_embd", "block_size", "mlp")
+
+
+def settings(args, defaults: dict) -> dict:
+    chosen = {k: getattr(args, k) for k in defaults}
+    return {**chosen, "seeds": ind.protocol_seeds(), "device": str(args.device),
+            "settings_follow_protocol": chosen == defaults}
+
+
+def start_environment(device: str, heads: int, half: int) -> dict:
+    """The record at the start, with the attention probe run at the study's own device, shape and dtype."""
+    kind = str(device).split(":")[0]
+    attention = detect_attention_backend(batch=1, heads=heads, seq_len=2 * half, head_dim=64, dtype=torch.float32,
+                                         device=kind, requires_grad=False)
+    environment = environment_record(attention=attention)
+    if kind == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    return environment
+
+
+def finish_environment(environment: dict, device: str) -> dict:
+    """The record with the device this run used and its peak memory read after the work."""
+    if str(device).startswith("cuda"):
+        environment["peak_memory_bytes"] = int(torch.cuda.max_memory_allocated(device))
+    else:
+        environment["device"], environment["peak_memory_bytes"] = "cpu", None
+    return environment
+
+
+def check_against_record(entries: list[dict], run_results: Path) -> None:
+    doc = json.loads(Path(run_results).read_text(encoding="utf-8"))
+    want = {w["file"]: w for w in doc["weights"]}
+    have = {e["file"]: e for e in entries}
+    if set(want) != set(have):
+        raise SystemExit(f"the folder and the run's record differ: missing {sorted(set(want) - set(have))}, "
+                         f"not recorded {sorted(set(have) - set(want))}")
+    wrong = [f for f in have if want[f]["sha256"] != have[f]["sha256"] or want[f]["step"] != have[f]["step"]]
+    if wrong:
+        raise SystemExit(f"these files do not match the run's record: {sorted(wrong)}")
+
+
+def run_scores(args) -> Path:
+    paths = sorted(Path(args.weights_dir).glob("step_*.pt"))
+    if not paths:
+        raise SystemExit(f"no step_*.pt files in {args.weights_dir}")
+    first, _, _ = ind.load_weights(paths[0])
+    environment = start_environment(args.device, first.config.n_head, args.half)
+    idx = ind.repeated_sequences(args.sequences, args.half, low=args.low, high=args.high)
+    try:
+        entries = ind.score_checkpoints(paths, idx, args.device)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+    if args.run_results:
+        check_against_record(entries, args.run_results)
+    chosen = settings(args, SCORE_DEFAULTS)
+    payload = {
+        "kind": "induction_scores",
+        "settings": chosen,
+        "run_results": Path(args.run_results).name if args.run_results else None,
+        "checked_against_run": args.run_results is not None,
+        "main_run_schedule": len(entries) == MAIN_RUN_CHECKPOINTS,
+        "checkpoints": entries,
+        "fastest_rise": ind.fastest_rise([e["step"] for e in entries], [e["summed"] for e in entries]),
+    }
+    environment = finish_environment(environment, args.device)
+    return write_results(f"induction-scores-{args.name}", payload, environment=environment,
+                         results_dir=args.results_dir)
+
+
+def weights_follow_protocol(config: dict, run_settings: dict, step: int) -> bool:
+    """True for the final weights of chapter 9's model: its shape, seed 0, 1,908 steps of 524,288 tokens."""
+    return (config == {k: getattr(ind.ATTENTION_ONLY, k) for k in SHAPE_KEYS}
+            and run_settings == ATTENTION_ONLY_RUN and step == run_settings["total_steps"])
+
+
+def run_patching(args) -> Path:
+    model, step, train = ind.load_weights(args.weights, args.device)
+    if model.config.n_layer < 2:
+        raise SystemExit("H5 reads the second layer, and this model has one")
+    environment = start_environment(args.device, model.config.n_head, args.half)
+    idx = ind.repeated_sequences(args.sequences, args.half, low=args.low, high=args.high)
+    scores = ind.induction_scores(model, idx)
+    clean, corrupted = ind.patching_pairs(args.pairs, args.half, low=args.low, high=args.high)
+    run = ind.patch_heads(model, clean, corrupted, half=args.half)
+    try:
+        result = ind.h5_decision(scores, run, resamples=args.resamples)
+        report = ind.patching_report(run, scores, result, resamples=args.resamples)
+    except ValueError as exc:
+        raise SystemExit(f"no ratio can be formed: {exc}. Mean clean {float(run.clean_logprob.mean()):.4f}, "
+                         f"mean corrupted {float(run.corrupted_logprob.mean()):.4f}")
+    config = {k: getattr(model.config, k) for k in SHAPE_KEYS}
+    run_settings = {k: train[k] for k in ATTENTION_ONLY_RUN}
+    weights_ok = weights_follow_protocol(config, run_settings, step)
+    chosen = settings(args, PATCHING_DEFAULTS)
+    payload = {
+        "kind": "activation_patching",
+        "settings": chosen,
+        "weights": {"file": Path(args.weights).name, "sha256": sha256_file(Path(args.weights)), "step": step},
+        "config": config,
+        "training": run_settings,
+        "weights_follow_protocol": weights_ok,
+        "follows_protocol": weights_ok and chosen["settings_follow_protocol"],
+        **report,
+    }
+    environment = finish_environment(environment, args.device)
+    return write_results(f"patching-{args.name}", payload, environment=environment, results_dir=args.results_dir)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="command", required=True)
+    for name in ("scores", "patching"):
+        p = sub.add_parser(name)
+        p.add_argument("--name", required=True, help="the results file is named after this")
+        p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+        p.add_argument("--results-dir", type=Path, default=RESULTS_DIR)
+        for key, value in (SCORE_DEFAULTS if name == "scores" else PATCHING_DEFAULTS).items():
+            p.add_argument(f"--{key}", type=int, default=value)
+        if name == "scores":
+            p.add_argument("--weights-dir", type=Path, required=True)
+            p.add_argument("--run-results", type=Path, help="the training run's results file, to check the files")
+        else:
+            p.add_argument("--weights", type=Path, required=True)
+    args = ap.parse_args(argv)
+    path = run_scores(args) if args.command == "scores" else run_patching(args)
+    print(f"results written to {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

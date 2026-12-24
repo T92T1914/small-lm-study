@@ -24,6 +24,17 @@ The input of each attention layer's output projection holds the 8 head outputs s
 
 For each head, the per pair values (patched minus corrupted) and (clean minus corrupted) go to `slm.stats.bootstrap_ratio_of_means`, which gives the ratio of means and a paired percentile interval from 10,000 resamples with seed 3002. `h5_decision` takes the k second layer heads with induction score at least 0.4, computes each interval at level 1 minus 0.05 / k, and passes H5 when the highest lower bound is at least 0.5. With no head at 0.4 it fails.
 
+## Running the study
+
+`scripts/induction_study.py` writes the results files. The first command scores every weight file the segment runner saved for the main run and checks that the folder holds exactly the files the run's results file lists, each with its recorded SHA-256 and step. The second scores and patches the final weights of the two layer model.
+
+```
+python scripts/induction_study.py scores --name main-run --weights-dir <weights folder> --run-results results/<main run>.json
+python scripts/induction_study.py patching --name attention-only --weights <weights folder>/step_001908.pt
+```
+
+`results/induction-scores-<name>.json` holds every head's score at every step, the summed score and the interval between checkpoints where the summed score rises fastest per training step. Checkpoints sit 50, 250 or 1,000 steps apart, and the last two of the main run 865, so the rise is divided by the gap. `results/patching-<name>.json` holds every head's induction score, its recovery ratio with a 95% interval, the ratio of the mean logit beside it and the H5 decision with each entered head's interval at level 1 minus 0.05 / k. Both record the sequence and pair settings and whether they equal the protocol's, the device the measurement ran on, and an attention probe at the study's own shape in float32. The scores file says whether it was checked against the run and whether it holds all 82 checkpoints of the main run. The patching file records the model's shape and training settings and says whether they are those of chapter 9's model at its final step, seed 0 and 1,908 steps of 524,288 tokens. The step range of any bump in the training loss, which chapter 9 also asks for, is not computed yet.
+
 ## The hand built circuit
 
 `tests/induction_circuit.py` sets the weights of a 2 layer, 8 head model of width 512 by hand, with vocabulary 64 and halves of 24 tokens so that one hot token vectors fit in a head of 64. The residual stream holds the token, the position as cosines and sines at 16 frequencies and the previous token, and a negated copy of the same features in the upper 256 dimensions keeps the mean of the built features at zero, so LayerNorm only rescales them. Head 0 of layer 0 attends to the previous position and writes its token. Head 0 of layer 1 attends to the position whose previous token equals the current token and copies that position's token to the output. Head 3 of layer 0 holds random weights with standard deviation 0.01. Head 5 of layer 1 holds random weights with standard deviation 0.3 on its query, key and output projections, so its attention is sharp and its output, with a mean norm of 12.7 at the metric positions against 7.0 for the induction head, moves the logits of both runs. Every other head is zero.
@@ -32,4 +43,4 @@ On 40 sequences and 30 pairs the induction head scores 0.979 and every other hea
 
 ## Limits
 
-The hand built model shows that the code finds an induction head that exists and does not credit a head that changes the output without copying the next token. It says nothing about the trained model, whose heads may split the work. Patching replaces a head's output at every position at once, including the first half, and the protocol does not ask for position by position patching. The scores of the 124M checkpoints run through the same `induction_scores` function once those checkpoints exist.
+The hand built model shows that the code finds an induction head that exists and does not credit a head that changes the output without copying the next token. It says nothing about the trained model, whose heads may split the work. Patching replaces a head's output at every position at once, including the first half, and the protocol does not ask for position by position patching. The 124M checkpoints and the trained two layer model do not exist yet, so neither command has run on real weights.
