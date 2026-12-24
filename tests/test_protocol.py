@@ -14,6 +14,8 @@ from slm.protocol import (
     current_protocol_sha256,
     induction_checkpoint_steps,
     machine_block,
+    machine_block_at,
+    platform_errors,
     REPO_ROOT,
     protocol_errors,
     protocol_sha256,
@@ -234,3 +236,80 @@ def test_guard_refuses_unknown_tasks_and_purposes(clean_tree):
     with pytest.raises(ScoringRefused, match="purpose"):
         authorize_test_scoring(model="m", task="piqa", shots=0, purpose="peek")
     assert not ledger.exists()
+
+
+def test_the_version_counts_the_amendments_and_amendment_1_fixes_native_windows(block):
+    text = PROTOCOL_PATH.read_text(encoding="utf-8")
+    log = text.split("## Amendment log", 1)[1]
+    entries = re.findall(r"^\d+\. ", log, re.M)
+    assert block["protocol_version"] == 1 + len(entries)
+    assert block["long_run_platform"] == "native-windows"
+    assert "1. December 23, 2026. The long runs use native Windows" in log
+
+
+def test_the_first_committed_protocol_names_no_platform():
+    import subprocess
+
+    first = subprocess.run(
+        ["git", "log", "--diff-filter=A", "--format=%H", "--", "PROTOCOL.md"],
+        capture_output=True, text=True, check=True, cwd=REPO_ROOT,
+    ).stdout.split()
+    if not first:
+        pytest.skip("PROTOCOL.md is not committed yet")
+    old = machine_block_at(first[-1])
+    assert old is not None and old["protocol_version"] == 1 and "long_run_platform" not in old
+    assert machine_block_at("--output=x") is None
+    assert machine_block_at("0" * 40) is None
+
+
+def _training_doc(platform="native-windows", device="cuda", segments=2):
+    env = {"device": device, "platform": platform, "revision": "a" * 40}
+    return {"kind": "training_run", "environment": dict(env),
+            "segments": [{"environment": dict(env), "start_step": i} for i in range(segments)]}
+
+
+AMENDED = {"long_run_platform": "native-windows"}
+
+
+def test_a_training_run_on_the_card_must_name_the_protocol_platform():
+    amended = lambda rev: AMENDED  # noqa: E731
+    assert platform_errors(_training_doc(), block_at=amended) == []
+
+    doc = _training_doc()
+    doc["environment"]["platform"] = "wsl2"
+    assert platform_errors(doc, block_at=amended) == [
+        "environment.platform is 'wsl2', the protocol requires 'native-windows'"]
+
+    doc = _training_doc()
+    doc["segments"][1]["environment"]["platform"] = "wsl2"
+    assert platform_errors(doc, block_at=amended) == [
+        "segment 1 ran on 'wsl2', the protocol requires 'native-windows'"]
+
+    doc = _training_doc()
+    doc["segments"][0]["environment"] = None
+    assert platform_errors(doc, block_at=amended) == ["segment 0 has no environment record"]
+
+
+def test_a_training_run_from_before_amendment_1_fails():
+    doc = _training_doc()
+    errors = platform_errors(doc, block_at=lambda rev: {"protocol_version": 1})
+    assert errors == ["PROTOCOL.md at revision aaaaaaaaaaaa names no long run platform, so the run predates amendment 1"]
+    assert "predates amendment 1" in platform_errors(doc, block_at=lambda rev: None)[0]
+
+
+def test_the_platform_rule_leaves_cpu_runs_and_other_files_alone():
+    never = lambda rev: pytest.fail("the protocol should not be read")  # noqa: E731
+    assert platform_errors(_training_doc(platform="linux", device="cpu"), block_at=never) == []
+    timing = _training_doc(platform="linux")
+    timing["kind"] = "throughput"
+    assert platform_errors(timing, block_at=never) == []
+
+
+def test_an_unreadable_committed_block_reads_as_no_block(monkeypatch):
+    from types import SimpleNamespace
+
+    from slm import protocol
+
+    for stdout in (b"\xff\xfe", b"# Study protocol\n\nNo block here.\n"):
+        monkeypatch.setattr(protocol.subprocess, "run", lambda *a, stdout=stdout, **k: SimpleNamespace(stdout=stdout))
+        assert machine_block_at("a" * 40) is None

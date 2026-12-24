@@ -61,7 +61,59 @@ def protocol_errors(doc: dict[str, Any]) -> list[str]:
 
 def machine_block(path: Path = PROTOCOL_PATH) -> dict[str, Any]:
     """The JSON block under the heading Machine readable block."""
-    text = Path(path).read_text(encoding="utf-8")
+    return machine_block_from_text(Path(path).read_text(encoding="utf-8"))
+
+
+def machine_block_at(revision: str) -> dict[str, Any] | None:
+    """The machine readable block of PROTOCOL.md as committed at `revision`, or None if it is absent there."""
+    if not _HEX40.fullmatch(revision):
+        return None
+    try:
+        data = subprocess.run(
+            ["git", "show", f"{revision}:PROTOCOL.md"], cwd=REPO_ROOT, capture_output=True,
+            check=True, timeout=30, **_NO_WINDOW,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        return machine_block_from_text(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):  # json.JSONDecodeError is a ValueError
+        return None
+
+
+def platform_errors(doc: dict[str, Any], block_at=None) -> list[str]:
+    """Check a training results file against the platform amendment 1 fixed for runs on a CUDA device.
+
+    The protocol committed at the file's own revision must name the platform,
+    so a run from before the amendment fails, and the top environment record
+    and every segment's record must name that platform.
+    """
+    if doc.get("kind") != "training_run":
+        return []
+    env = doc.get("environment") or {}
+    segments = doc.get("segments") or []
+    cuda = env.get("device") == "cuda" or any((s.get("environment") or {}).get("device") == "cuda" for s in segments)
+    if not cuda:
+        return []
+    revision = env.get("revision")
+    block = (block_at or machine_block_at)(revision) if isinstance(revision, str) else None
+    want = (block or {}).get("long_run_platform")
+    if want is None:
+        return [f"PROTOCOL.md at revision {str(revision)[:12]} names no long run platform, so the run predates amendment 1"]
+    errors = []
+    if env.get("platform") != want:
+        errors.append(f"environment.platform is {env.get('platform')!r}, the protocol requires {want!r}")
+    for i, segment in enumerate(segments):
+        seg_env = segment.get("environment")
+        if not seg_env:
+            errors.append(f"segment {i} has no environment record")
+        elif seg_env.get("platform") != want:
+            errors.append(f"segment {i} ran on {seg_env.get('platform')!r}, the protocol requires {want!r}")
+    return errors
+
+
+def machine_block_from_text(text: str) -> dict[str, Any]:
+    """The JSON block of a protocol text."""
     match = re.search(r"^## Machine readable block\s*```json\n(.*?)\n```", text, re.S | re.M)
     if not match:
         raise ValueError("PROTOCOL.md has no machine readable block")
