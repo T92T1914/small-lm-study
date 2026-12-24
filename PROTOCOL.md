@@ -6,7 +6,7 @@ This protocol fixes the hypotheses, metrics, benchmarks, seeds, statistical meth
 
 Every results file records the SHA-256 hash of this file, computed over its bytes with line endings normalized to LF (`slm.protocol.protocol_sha256`). A test fails when a results file names a hash other than the hash of `PROTOCOL.md` at the commit the results file records. A change to this file is an amendment. An amendment is its own commit with a subject that starts with `Amend the protocol`, it is listed in the amendment log at the end of this file with its reason, and it never changes a hypothesis, a metric or a test set rule after the result it concerns has been seen. A result produced under an earlier version keeps that version's hash.
 
-The machine readable block at the end holds the seeds, the held out splits, the test set scoring caps, the induction checkpoint schedule, the compute caps, the settings of the scaling fit and the pinned evaluation. Code reads them from there, so the prose and the code cannot disagree.
+The machine readable block at the end holds the seeds, the held out splits, the test set scoring caps, the induction checkpoint schedule, the compute caps, the settings of the scaling fit, the pinned evaluation and the loss bump rule. Code reads them from there, so the prose and the code cannot disagree.
 
 ## Shared model and training recipe
 
@@ -136,6 +136,8 @@ The causal test uses a two layer attention only model with 8 heads of 64, contex
 
 The 124M alignment is descriptive. The report gives the step at which the summed induction score of the main run's heads rises fastest and the step range of any bump in the training loss, and makes no causal claim about the 124M model, since evidence there is correlational ([Olsson and colleagues, 2022](https://arxiv.org/abs/2209.11895)).
 
+Amendment 4 defines the bump. Olsson and colleagues list among the things that happen together at the phase change that the loss curve undergoes a period of visibly steeper improvement than the parts of the curve before and after, and they plot the derivative of the loss with respect to the log of elapsed tokens. The rule searches the steps from the first step after the warmup to the last step whose cosine learning rate is still at least a tenth of its maximum, steps 701 to 15,145 of the main run, as the run records them. The search ends there because the falling learning rate later in the decay first steepens the loss curve and then flattens it as the rate nears zero, which would make a peak of steepness with no induction in it. The warmup is left out because the fall from the starting loss is steeper than anything after it, so a rule that saw it would report a bump in every run. A bump in the warmup, the first 367,001,600 tokens of the main run, or after step 15,145 is therefore not reported, while the dense induction checkpoints every 50 steps to step 2,000 still cover the warmup. A peak also needs lower steepness after it inside the window, so a bump centered within about 0.1 decades of the window's end, after about step 12,000 of the main run, is rarely found. The losses in the window are grouped into bins 0.05 decades of step wide, starting at the first step of the window, and a bin with fewer than 5 steps is dropped. Each bin gives its median loss, the median of its log10 steps and a standard error of the median, the larger of two values. The first is the square root of pi over 2, about 1.2533, times 1.4826 times the bin's median absolute deviation over the square root of its step count. The second is a floor shared by all bins, 1.4826 times the median absolute deviation of the second differences of the bin medians, over the square root of 6, which catches noise that moves whole bins together, such as the steps that read one data shard. The steepness at each inner bin is the fall in median loss between its two neighbors over the distance between their median log10 steps, and its standard error is the root sum of squares of their standard errors over the same distance. A bump is a peak of positive steepness, higher than the bin before it and at least as high as the bin after it, whose prominence, measured as in `scipy.signal.peak_prominences`, is at least 5 times the square root of 2 times the standard error of the steepness at the peak, and at least a tenth of the steepness at the peak. Its step range covers the bins around the peak whose steepness stays above the peak minus half the prominence, from the first step of the first bin to the last step of the last. The report gives each bump's step range, its peak and prominence, and whether the interval where the summed induction score rises fastest overlaps one, counting a checkpoint at step s as the weights after s updates and the loss of step k as measured on the weights after k minus 1. `src/slm/lossbump.py` holds the rule.
+
 ## Test set rules
 
 Selection of learning rates, checkpoints and formats uses the fine tuning validation sets and the FineWeb validation loss only. Every split in the evaluation table is a held out split for this study, whether its source calls it validation or test, and so are the GSM8K test set and the arithmetic test set. A test scoring is any scoring of one of these splits, and it runs only through `slm.guard.authorize_test_scoring`, which appends the model, task, shots, purpose, revision, protocol hash and time to `ledger/test-scorings.jsonl` before the scoring starts and refuses a scoring past the cap. The caps are:
@@ -168,7 +170,7 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
 
 ```json
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "long_run_platform": "native-windows",
   "scaling_fit": {
     "huber_delta": 0.001,
@@ -204,6 +206,15 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
     "every_1000_after": true,
     "main_run_steps": 18865,
     "count": 82
+  },
+  "loss_bump": {
+    "bin_decades": 0.05,
+    "min_bin_steps": 5,
+    "prominence_standard_errors": 5.0,
+    "prominence_fraction": 0.1,
+    "window_starts_after_warmup": true,
+    "window_ends_at_lr_fraction": 0.1,
+    "between_bin_floor": true
   },
   "evaluation": {
     "harness": {
@@ -273,3 +284,4 @@ Caps are in card hours on the RTX 4090 and include evaluation inside the chapter
 1. December 23, 2026. The long runs use native Windows, and WSL2 is left out. Chapter 1's measured run on native Windows at `100b219` (`results/throughput-2026-12-23.json`) found that the dispatcher selected the flash attention kernel, which a 2024 [PyTorch forum report](https://discuss.pytorch.org/t/flash-attention-compilation-warning/196692) said the native Windows wheels of that time lacked, and trained GPT-2 124M at 118,200 tokens per second in the short window, 63% of the measured 160.6 TFLOPS matrix multiply ceiling. At the end to end rate of 113,500 tokens per second the main run takes about 24 hours, inside its 40 hour cap. The scheduled task that starts the segments is a Windows task, and its idle check reads the Windows console session, which a WSL2 process cannot see. No WSL2 run was made, so the choice rests on one measured platform and on the 22% to 39% by which every size beat its prediction, not on a measured gap between the two. No training result existed when this amendment was made. `protocol_version` becomes 2 and `long_run_platform` is added to the machine readable block.
 2. December 24, 2026. Chapter 2 gains the stopping rules of the fit, the rule that a fit whose kept start has not converged writes no prediction, the sample standard deviation of the seed losses and the method of the secondary fit, all of which the chapter had left open. No sweep run had started and no training result existed when this amendment was made. `protocol_version` becomes 3 and `scaling_fit` is added to the machine readable block.
 3. December 24, 2026. Chapter 6 gains the pinned harness, `lm_eval` 0.4.13 with the task files it ships, the backend, precision, batch size and seeds every scoring uses, the Hub commits of the three baselines, which the chapter required before the first test scoring, the scope of the scoring script and what its samples file keeps. No test set had been scored and the ledger was empty when this amendment was made. `protocol_version` becomes 4 and `evaluation` is added to the machine readable block.
+4. December 24, 2026. Chapter 9 gains the definition of a bump in the training loss, the window it is searched in and the rule that finds its step range, which the chapter asked for and did not define. No main run loss existed when this amendment was made. `protocol_version` becomes 5 and `loss_bump` is added to the machine readable block.

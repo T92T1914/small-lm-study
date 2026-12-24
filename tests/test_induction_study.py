@@ -9,6 +9,7 @@ import torch
 
 import induction_circuit as circuit
 from slm import induction as ind
+from slm import lossbump
 from slm.data.shards import write_shard
 from slm.envrecord import validate_results
 from slm.protocol import protocol_errors
@@ -88,7 +89,13 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     path = weights / f"step_{trainer.step:06d}.pt"
     record.append({"step": trainer.step, "file": path.name, "sha256": save_weights(trainer, path)})
     run = tmp_path / "train-run.json"
-    run.write_text(json.dumps({"weights": record}), encoding="utf-8")
+    # The weights come from a tiny run, and the recorded loss stands in for a run of 3,000 steps
+    # with a fall of 0.25 nats planted at step 700, inside the rule's window from step 112 to 2,409.
+    s = np.arange(1, 3_001)
+    loss = 3.0 + 11.4 * s ** -0.3 - 0.25 / (1 + np.exp(-(np.log10(s) - np.log10(700)) / 0.04))
+    loss = list(loss + np.random.default_rng(21).normal(0, 0.03, len(s)))
+    run_doc = {"weights": record, "config": {"total_steps": 3_000, "warmup_frac": 0.0371}, "train_loss": loss}
+    run.write_text(json.dumps(run_doc), encoding="utf-8")
 
     mod = load_script()
     out = tmp_path / "results"
@@ -104,11 +111,17 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     assert doc["settings"]["settings_follow_protocol"] is False and doc["settings"]["sequences"] == 20
 
     assert doc["checked_against_run"] is True and doc["main_run_schedule"] is False
+    bump = doc["loss_bump"]
+    assert bump["warmup_steps"] == 111 and bump["steps"] == 3_000 and bump["window"] == [112, 2_409]
+    assert bump["bumps"] == lossbump.loss_bumps(loss, 112, 2_409)
+    assert [b["from_step"] <= 700 <= b["to_step"] for b in bump["bumps"]] == [True]
+    # The fastest rise, from step 2 to 3, lies inside the warmup, where the rule sees nothing.
+    assert bump["fastest_rise_overlaps_bump"] is None
     assert doc["environment"]["device"] == "cpu" and doc["environment"]["peak_memory_bytes"] is None
     assert doc["environment"]["attention_probe"]["device"] == "cpu"
 
     def refused(entries, match, name):
-        run.write_text(json.dumps({"weights": entries}), encoding="utf-8")
+        run.write_text(json.dumps(dict(run_doc, weights=entries)), encoding="utf-8")
         with pytest.raises(SystemExit, match=match):
             mod.main(["scores", "--name", name, "--weights-dir", str(weights), "--run-results", str(run),
                       "--results-dir", str(out), "--sequences", "20", *SMALL])
@@ -117,7 +130,55 @@ def test_scores_over_a_run_end_to_end(shards, tmp_path):
     refused([dict(r, step=7) if r["step"] == 2 else r for r in record], "step_000002.pt", "b")
     refused(record + [{"step": 4, "file": "step_000004.pt", "sha256": "0" * 64}], "missing", "c")
     refused(record[1:], "not recorded", "d")
+    for broken, match in ((dict(run_doc, train_loss=loss[:100]), "records 100 losses for 3000 steps"),
+                          ({"weights": record}, "has no training loss and schedule"),
+                          (dict(run_doc, train_loss=None), "has no training loss and schedule"),
+                          (dict(run_doc, train_loss=[float("nan")] * 3_000), "cannot be read for bumps")):
+        run.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(SystemExit, match=match):
+            mod.main(["scores", "--name", "e", "--weights-dir", str(weights), "--run-results", str(run),
+                      "--results-dir", str(out), "--sequences", "20", *SMALL])
+        assert not (out / "induction-scores-e.json").exists()
     assert not (out / "induction-scores-a.json").exists()
+
+
+def test_a_run_whose_losses_cannot_be_read_is_refused_before_any_checkpoint_is_scored(tmp_path, monkeypatch):
+    mod = load_script()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    run = tmp_path / "train-run.json"
+    run.write_text(json.dumps({"weights": [], "config": {"total_steps": 3_000, "warmup_frac": 0.0371},
+                               "train_loss": [float("nan")] * 3_000}), encoding="utf-8")
+
+    def scored(*args, **kwargs):
+        raise AssertionError("a checkpoint was scored before the losses were read")
+
+    monkeypatch.setattr(mod.ind, "score_checkpoints", scored)
+    with pytest.raises(SystemExit, match="cannot be read for bumps"):
+        mod.main(["scores", "--name", "e", "--weights-dir", str(weights), "--run-results", str(run),
+                  "--results-dir", str(tmp_path / "results"), "--sequences", "20", *SMALL])
+
+
+def test_the_overlap_of_the_fastest_rise_with_a_bump_counts_weights_after_updates():
+    mod = load_script()
+    s = np.arange(1, 3_001)
+    loss = list(3.0 + 11.4 * s ** -0.3 - 0.25 / (1 + np.exp(-(np.log10(s) - np.log10(700)) / 0.04)))
+    report = mod.run_bumps({"config": {"total_steps": 3_000, "warmup_frac": 0.0371}, "train_loss": loss})
+    assert report["window"] == list(lossbump.search_window(3_000, 111))
+    (bump,) = report["bumps"]
+    a, b = bump["from_step"], bump["to_step"]
+
+    def overlaps(rise):
+        return mod.overlap(report, rise)
+
+    # The loss of step a is measured on the weights after a - 1 updates.
+    assert overlaps({"from_step": a - 50, "to_step": a - 1, "per_step": 1.0}) is True
+    assert overlaps({"from_step": a - 50, "to_step": a - 2, "per_step": 1.0}) is False
+    assert overlaps({"from_step": b - 1, "to_step": b + 50, "per_step": 1.0}) is True
+    assert overlaps({"from_step": b, "to_step": b + 50, "per_step": 1.0}) is False
+    assert overlaps(None) is None
+    assert overlaps({"from_step": 2, "to_step": 3, "per_step": 1.0}) is None
+    assert overlaps({"from_step": 2_500, "to_step": 2_750, "per_step": 1.0}) is None
 
 
 def test_a_weight_file_named_for_another_step_is_refused(shards, tmp_path):
