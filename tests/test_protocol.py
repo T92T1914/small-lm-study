@@ -319,13 +319,15 @@ def test_power_table_reaches_its_power_in_an_exact_calculation():
     """Amendment 5: the one seed column against the exact power of the paired z test it plans."""
     rows = re.findall(r"^\| ([^|]+) \| ([\d,]+) \| (0\.\d+) \| ([\d.]+) points \|", PROTOCOL_PATH.read_text(encoding="utf-8"), re.M)
     assert len(rows) == 8
-    for name, n, p, one in rows:
-        n, p, d = int(n.replace(",", "")), float(p), float(one) / 100
+    for name, n, p, _ in rows:
+        n, p = int(n.replace(",", "")), float(p)
+        d = power.mde(n, p, 0.5)  # before rounding, since rounding to 0.01 points alone moves power by about 0.003
         b, c, prob = power.paired_count_distribution(n, p + d / 2, p - d / 2, 0.5)
-        # The window spans 12 standard deviations of each count, so what it leaves out is far below 1e-9. Log factorials near 82,000 in float64 leave
-        # about 2e-11 of rounding in the sum, so 1e-9 tests the window and not the rounding.
+        # The window spans 12 standard deviations of each count, so what it leaves out is far below 1e-9.
+        # Log factorials up to about 120,000 in float64 leave about 2e-11 of rounding in the sum,
+        # so 1e-9 tests the window and not the rounding.
         assert prob.sum() == pytest.approx(1.0, abs=1e-9), name
-        assert 0.795 <= power.exact_paired_power(n, p + d / 2, p - d / 2, 0.5) <= 0.81, name
+        assert abs(power.exact_paired_power(n, p + d / 2, p - d / 2, 0.5) - 0.80) <= 0.006, name
 
 
 def test_exact_power_matches_a_brute_force_enumeration():
