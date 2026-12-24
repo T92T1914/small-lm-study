@@ -4,8 +4,10 @@ The machine keeps a shared lock file, one line per event, each of the form
 `<state> <job> <YYYY-MM-DD> <HH:MM> [zone] [note]` with state busy, free or
 waiting. A job may run heavy work only when no other job's latest busy or
 free line says busy within the last two hours. A job named in `defer_to`
-that wrote a waiting line not yet followed by its own busy or free line is
-waiting first, and the run defers to it. Lines are only ever appended.
+whose waiting line is less than 45 minutes old and not yet followed by its
+own busy or free line is waiting first, and the run defers to it. An older
+waiting line holds nobody until that job writes a new one. Lines are only
+ever appended.
 
 Another job's busy line whose note says `quiet timing` asks for a quiet
 machine for a short turn. It holds the lock until that job frees it or for
@@ -31,6 +33,7 @@ from typing import Iterable
 
 LOCK_HOURS = 2
 QUIET_TIMING_MINUTES = 20
+WAITING_MINUTES = 45
 QUIET_TIMING = "quiet timing"
 _NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
@@ -79,9 +82,10 @@ def lock_blocker(lock: Path, me: str, defer_to: Iterable[str] = (), now: datetim
     for job, line in held.items():
         if job != me and line.state == "busy" and now - line.when < (quiet if is_quiet_timing(line) else recent):
             return f"{job} holds the lock since {line.when:%H:%M}"
+    waiting = timedelta(minutes=WAITING_MINUTES)
     for job in defer_to:
         line = queued.get(job)
-        if line and job != me and now - line.when < recent:
+        if line and job != me and now - line.when < waiting:
             return f"{job} has been waiting since {line.when:%H:%M}"
     return None
 
