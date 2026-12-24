@@ -8,7 +8,7 @@ with respect to the log of elapsed tokens. Amendment 4 of the protocol turns
 that into the rule below.
 
 The search window runs from the first step after the warmup to the last step
-whose cosine learning rate is still at least half its maximum. The losses in
+whose cosine learning rate is still at least a tenth of its maximum. The losses in
 the window are grouped into bins 0.05 decades of step wide, starting at the
 first step of the window. Each bin with at least 5 steps gives the median
 loss, the median of log10 step and a standard error of that median: the
@@ -38,7 +38,7 @@ BIN_DECADES = 0.05
 MIN_BIN_STEPS = 5
 PROMINENCE_SE = 5.0
 PROMINENCE_FRACTION = 0.1
-WINDOW_LR_FRACTION = 0.5
+WINDOW_LR_FRACTION = 0.1
 # The standard error of a median from the median absolute deviation under a
 # normal distribution: 1.4826 turns the deviation into a standard deviation
 # and the square root of pi over 2, about 1.2533, is the median's extra spread.
@@ -59,14 +59,16 @@ class Bins:
 
 
 def search_window(total_steps: int, warmup_steps: int) -> tuple[int, int]:
-    """The first step after the warmup and the last step whose learning rate is at least half its maximum.
+    """The first step after the warmup and the last step whose learning rate is at least a tenth of its maximum.
 
     Step k trains at `slm.train.learning_rate(k - 1)`. That is the maximum at
-    step w + 1, and the cosine decay brings it to half the maximum once
-    (k - 1 - w) reaches half of (total_steps - w).
+    step w + 1, and the cosine decay holds it at or above the fraction f of
+    the maximum while (k - 1 - w) / (total_steps - w) stays at or below
+    arccos(2f - 1) / pi.
     """
     first = warmup_steps + 1
-    return first, first + (total_steps - warmup_steps) // 2
+    progress = math.acos(2 * WINDOW_LR_FRACTION - 1) / math.pi
+    return first, first + math.floor(progress * (total_steps - warmup_steps))
 
 
 def log_bins(losses: list[float], first_step: int, last_step: int) -> Bins:

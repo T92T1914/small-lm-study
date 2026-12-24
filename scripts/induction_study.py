@@ -70,38 +70,39 @@ def finish_environment(environment: dict, device: str) -> dict:
     return environment
 
 
-def run_losses(run: dict) -> tuple[list[float], int, int, int]:
-    """A run's recorded losses, its warmup and the rule's search window, or a refusal saying what is missing."""
+def run_bumps(run: dict) -> dict:
+    """The bumps in a run's recorded loss inside the rule's window, or a refusal saying why they cannot be read."""
     try:
         config, losses = run["config"], run["train_loss"]
-        total, warmup = config["total_steps"], TrainConfig(total_steps=config["total_steps"],
-                                                           warmup_frac=config["warmup_frac"]).warmup_steps
+        total = config["total_steps"]
+        warmup = TrainConfig(total_steps=total, warmup_frac=config["warmup_frac"]).warmup_steps
+        steps = len(losses)
     except (KeyError, TypeError) as exc:
         raise SystemExit(f"the run's results file has no training loss and schedule to read bumps from: {exc!r}")
-    if len(losses) != total:
-        raise SystemExit(f"the run records {len(losses)} losses for {total} steps")
+    if steps != total:
+        raise SystemExit(f"the run records {steps} losses for {total} steps")
     first, last = lossbump.search_window(total, warmup)
-    return losses, warmup, first, last
-
-
-def loss_bump_report(losses: list[float], warmup: int, first: int, last: int, rise: dict | None) -> dict:
-    """The bumps in a run's recorded loss inside the rule's window, and whether the fastest rise overlaps one.
-
-    A checkpoint at step s holds the weights after s updates, and the loss of
-    step k is measured on the weights after k - 1, so a bump from step a to
-    step b covers the weights after a - 1 to b - 1 updates. The overlap is
-    null when there is no rise or the rise lies wholly outside the window,
-    where the rule cannot see a bump.
-    """
     try:
         bumps = lossbump.loss_bumps(losses, first, last)
     except ValueError as exc:
         raise SystemExit(f"the run's training loss cannot be read for bumps: {exc}") from exc
-    overlaps = None
-    if rise is not None and rise["to_step"] >= first - 1 and rise["from_step"] <= last - 1:
-        overlaps = any(b["from_step"] - 1 <= rise["to_step"] and rise["from_step"] <= b["to_step"] - 1 for b in bumps)
-    return {"warmup_steps": warmup, "steps": len(losses), "window": [first, last], "bumps": bumps,
-            "fastest_rise_overlaps_bump": overlaps}
+    return {"warmup_steps": warmup, "steps": steps, "window": [first, last], "bumps": bumps}
+
+
+def overlap(report: dict, rise: dict | None) -> bool | None:
+    """Whether the interval where the summed score rises fastest overlaps a bump.
+
+    A checkpoint at step s holds the weights after s updates, and the loss of
+    step k is measured on the weights after k - 1, so a bump from step a to
+    step b covers the weights after a - 1 to b - 1 updates. Null when there is
+    no rise or the rise lies wholly outside the window, where the rule cannot
+    see a bump.
+    """
+    first, last = report["window"]
+    if rise is None or rise["to_step"] < first - 1 or rise["from_step"] > last - 1:
+        return None
+    return any(b["from_step"] - 1 <= rise["to_step"] and rise["from_step"] <= b["to_step"] - 1
+               for b in report["bumps"])
 
 
 def check_against_record(entries: list[dict], doc: dict) -> None:
@@ -117,8 +118,8 @@ def check_against_record(entries: list[dict], doc: dict) -> None:
 
 def run_scores(args) -> Path:
     run = json.loads(Path(args.run_results).read_text(encoding="utf-8")) if args.run_results else None
-    # The losses are checked before any checkpoint is scored.
-    losses = run_losses(run) if run is not None else None
+    # The bumps are read before any checkpoint is scored, so a run whose losses cannot be read is refused first.
+    bumps = run_bumps(run) if run is not None else None
     paths = sorted(Path(args.weights_dir).glob("step_*.pt"))
     if not paths:
         raise SystemExit(f"no step_*.pt files in {args.weights_dir}")
@@ -132,7 +133,8 @@ def run_scores(args) -> Path:
     if run is not None:
         check_against_record(entries, run)
     rise = ind.fastest_rise([e["step"] for e in entries], [e["summed"] for e in entries])
-    bumps = loss_bump_report(*losses, rise) if losses is not None else None
+    if bumps is not None:
+        bumps["fastest_rise_overlaps_bump"] = overlap(bumps, rise)
     chosen = settings(args, SCORE_DEFAULTS)
     payload = {
         "kind": "induction_scores",

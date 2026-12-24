@@ -76,8 +76,8 @@ def test_the_rule_constants_equal_the_protocol_block():
         "between_bin_floor": True}
 
 
-@pytest.mark.parametrize("steps, warmup, expected", [(STEPS, WARMUP, (701, 9_783)), (1_908, 71, (72, 990))])
-def test_the_window_ends_where_the_learning_rate_falls_below_half(steps, warmup, expected):
+@pytest.mark.parametrize("steps, warmup, expected", [(STEPS, WARMUP, (701, 15_145)), (1_908, 71, (72, 1_532))])
+def test_the_window_ends_where_the_learning_rate_falls_below_a_tenth(steps, warmup, expected):
     cfg = TrainConfig(total_steps=steps, warmup_frac=warmup / steps)
     assert cfg.warmup_steps == warmup
     first, last = lb.search_window(steps, warmup)
@@ -144,14 +144,14 @@ def test_the_warmup_fall_and_the_annealing_of_the_schedule_make_no_bump():
 
 
 def test_over_the_whole_decay_annealing_would_make_a_bump():
-    """Why the window ends at half the learning rate: past it, annealing steepens the curve and
+    """Why the window ends at a tenth of the learning rate: past it, annealing steepens the curve and
     then flattens it as the rate nears zero, which is a peak of steepness with no induction in it."""
     found = sum(bool(lb.loss_bumps(noisy(schedule_loss(0.5), seed=s), WARMUP + 1, STEPS)) for s in range(20))
     assert found >= 15
 
 
 def test_bumps_outside_the_window_are_not_seen():
-    for center in (300, 14_000):
+    for center in (300, 16_500):
         assert lb.loss_bumps(noisy(smooth_loss() + planted(0.2, center=center), seed=16), *window()) == []
 
 
@@ -193,16 +193,21 @@ def iid(rng, n):
 
 TABLE = [
     ("main smooth", STEPS, WARMUP, lambda: smooth_loss(), iid, None, 500, 0, 0),
-    ("main 0.05", STEPS, WARMUP, lambda: smooth_loss() + planted(0.05), iid, 3_000, 100, 5, 0),
-    ("main 0.08", STEPS, WARMUP, lambda: smooth_loss() + planted(0.08), iid, 3_000, 100, 83, 0),
-    ("main 0.12", STEPS, WARMUP, lambda: smooth_loss() + planted(0.12), iid, 3_000, 100, 98, 0),
-    ("main shard offsets", STEPS, WARMUP, lambda: smooth_loss(), lambda r, n: shard_noise(r, n, 0.01), None, 100, 0, 5),
-    ("main carried noise", STEPS, WARMUP, lambda: smooth_loss(), lambda r, n: carried_noise(r, n, 0.9), None, 100, 0, 6),
+    ("main 0.05", STEPS, WARMUP, lambda: smooth_loss() + planted(0.05), iid, 3_000, 100, 15, 0),
+    ("main 0.08", STEPS, WARMUP, lambda: smooth_loss() + planted(0.08), iid, 3_000, 100, 94, 0),
+    ("main 0.12", STEPS, WARMUP, lambda: smooth_loss() + planted(0.12), iid, 3_000, 100, 99, 0),
+    ("main 0.12 at 9000", STEPS, WARMUP, lambda: smooth_loss() + planted(0.12, center=9_000), iid, 9_000, 100, 100, 0),
+    ("main 0.12 at 11000", STEPS, WARMUP, lambda: smooth_loss() + planted(0.12, center=11_000), iid, 11_000, 100, 48, 0),
+    ("main 0.12 at 12000", STEPS, WARMUP, lambda: smooth_loss() + planted(0.12, center=12_000), iid, 12_000, 100, 1, 0),
+    ("main shard 0.01", STEPS, WARMUP, lambda: smooth_loss(), lambda r, n: shard_noise(r, n, 0.01), None, 100, 0, 6),
+    ("main shard 0.02", STEPS, WARMUP, lambda: smooth_loss(), lambda r, n: shard_noise(r, n, 0.02), None, 100, 0, 11),
+    ("main carried 0.9", STEPS, WARMUP, lambda: smooth_loss(), lambda r, n: carried_noise(r, n, 0.9), None, 100, 0, 11),
+    ("main carried 0.95", STEPS, WARMUP, lambda: smooth_loss(), lambda r, n: carried_noise(r, n, 0.95), None, 100, 0, 6),
     ("main annealing", STEPS, WARMUP, lambda: schedule_loss(0.5), iid, None, 100, 0, 0),
     ("small smooth", 1_908, 71, lambda: smooth_loss(1_908), iid, None, 500, 0, 0),
-    ("small 0.2", 1_908, 71, lambda: smooth_loss(1_908) + planted(0.2, center=400, steps=1_908), iid, 400, 100, 46, 0),
-    ("small 0.3", 1_908, 71, lambda: smooth_loss(1_908) + planted(0.3, center=400, steps=1_908), iid, 400, 100, 91, 0),
-    ("small 0.4", 1_908, 71, lambda: smooth_loss(1_908) + planted(0.4, center=400, steps=1_908), iid, 400, 100, 99, 0),
+    ("small 0.2", 1_908, 71, lambda: smooth_loss(1_908) + planted(0.2, center=400, steps=1_908), iid, 400, 100, 58, 0),
+    ("small 0.3", 1_908, 71, lambda: smooth_loss(1_908) + planted(0.3, center=400, steps=1_908), iid, 400, 100, 98, 0),
+    ("small 0.4", 1_908, 71, lambda: smooth_loss(1_908) + planted(0.4, center=400, steps=1_908), iid, 400, 100, 100, 0),
 ]
 
 
