@@ -8,9 +8,10 @@ that wrote a waiting line not yet followed by its own busy or free line is
 waiting first, and the run defers to it. Lines are only ever appended.
 
 Another job's busy line whose note says `quiet timing` asks for a quiet
-machine. A run that is already training saves and steps aside for it as it
-does for a game, until that job frees the lock or 20 minutes have passed
-since the line was written, whichever comes first.
+machine for a short turn. It holds the lock until that job frees it or for
+20 minutes after the line was written, whichever comes first, not for the
+two hours of an ordinary busy line. A run that is already training saves
+and steps aside for it as it does for a game.
 
 Idle time comes from the system's last input time and nothing else. On
 Windows that is GetLastInputInfo. Elsewhere it is unavailable, and a run
@@ -56,6 +57,10 @@ def parse_lock(text: str) -> list[LockLine]:
     return out
 
 
+def is_quiet_timing(line: LockLine) -> bool:
+    return line.state == "busy" and QUIET_TIMING in line.note.lower()
+
+
 def lock_blocker(lock: Path, me: str, defer_to: Iterable[str] = (), now: datetime | None = None) -> str | None:
     """Why this job may not start heavy work now, or None when it may."""
     if not lock.exists():
@@ -70,8 +75,9 @@ def lock_blocker(lock: Path, me: str, defer_to: Iterable[str] = (), now: datetim
         else:
             held[line.job] = line
             queued.pop(line.job, None)
+    quiet = timedelta(minutes=QUIET_TIMING_MINUTES)
     for job, line in held.items():
-        if job != me and line.state == "busy" and now - line.when < recent:
+        if job != me and line.state == "busy" and now - line.when < (quiet if is_quiet_timing(line) else recent):
             return f"{job} holds the lock since {line.when:%H:%M}"
     for job in defer_to:
         line = queued.get(job)
@@ -85,17 +91,22 @@ def quiet_timing_blocker(lock: Path, me: str, now: datetime | None = None) -> st
 
     It counts only that job's latest busy or free line, so a free line ends
     the turn, and only for the first 20 minutes after the line was written.
+    A lock file that cannot be read stops the run too, since the run cannot
+    tell whether a quiet turn has begun, and the run saves before it stops.
     """
-    if not lock.exists():
-        return None
     now = now or datetime.now()
+    try:
+        if not lock.exists():
+            return None
+        text = lock.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"the lock file cannot be read ({exc.__class__.__name__})"
     held: dict[str, LockLine] = {}
-    for line in parse_lock(lock.read_text(encoding="utf-8", errors="replace")):
+    for line in parse_lock(text):
         if line.state != "waiting":
             held[line.job] = line
     for job, line in held.items():
-        if (job != me and line.state == "busy" and QUIET_TIMING in line.note.lower()
-                and timedelta(0) <= now - line.when < timedelta(minutes=QUIET_TIMING_MINUTES)):
+        if job != me and is_quiet_timing(line) and now - line.when < timedelta(minutes=QUIET_TIMING_MINUTES):
             return f"{job} asked for quiet timing at {line.when:%H:%M}"
     return None
 

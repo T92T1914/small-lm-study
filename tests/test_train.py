@@ -177,14 +177,31 @@ def test_quiet_timing_rules(tmp_path):
     assert quiet_timing_blocker(lock, "timer", now=now) is None  # never for its own line
     assert quiet_timing_blocker(lock, "me", now=datetime(2026, 12, 24, 15, 9, 59)) is not None
     assert quiet_timing_blocker(lock, "me", now=datetime(2026, 12, 24, 15, 10)) is None  # 20 minutes have passed
-    freed = lock.read_text(encoding="utf-8") + "free timer 2026-12-24 14:56 CST timing done\n"
+    # Later lines of other jobs, and a later waiting line of the same job, leave the turn standing.
+    quiet = lock.read_text(encoding="utf-8")
+    lock.write_text(quiet + "busy other 2026-12-24 14:52 CST card checks\nfree me 2026-12-24 14:53 CST segment done\n"
+                    "waiting timer 2026-12-24 14:54 CST quiet timing again\n", encoding="utf-8")
+    assert quiet_timing_blocker(lock, "me", now=now) == "timer asked for quiet timing at 14:50"
+    freed = quiet + "free timer 2026-12-24 14:56 CST timing done\n"
     lock.write_text(freed, encoding="utf-8")
     assert quiet_timing_blocker(lock, "me", now=now) is None
     lock.write_text(freed + "busy other 2026-12-24 14:58 CST card checks, 4 processes\n", encoding="utf-8")
     assert quiet_timing_blocker(lock, "me", now=now) is None  # an ordinary busy line does not stop a running segment
+    # A lock file that cannot be read stops a running segment, which saves first.
+    assert "cannot be read" in quiet_timing_blocker(tmp_path, "me", now=now)  # a folder in place of the file
 
 
-def test_a_quiet_timing_line_stops_a_running_segment_and_the_next_start(shards, tmp_path, big_shard, capsys):
+def test_a_quiet_timing_line_holds_the_lock_for_20_minutes_not_two_hours(tmp_path):
+    lock = tmp_path / "heavy.lock"
+    lock.write_text("busy timer 2026-12-24 14:50 CST quiet timing of the decode step\n"
+                    "busy other 2026-12-24 13:30 CST card checks\n", encoding="utf-8")
+    assert "timer holds" in lock_blocker(lock, "me", now=datetime(2026, 12, 24, 15, 9))
+    assert "other holds" in lock_blocker(lock, "me", now=datetime(2026, 12, 24, 15, 10))  # the ordinary line still holds
+    lock.write_text("busy timer 2026-12-24 14:50 CST quiet timing of the decode step\n", encoding="utf-8")
+    assert lock_blocker(lock, "me", now=datetime(2026, 12, 24, 15, 10)) is None
+
+
+def test_a_quiet_timing_line_stops_a_running_segment_and_the_next_start_waits(shards, tmp_path, big_shard, capsys):
     import argparse
 
     mod = load_script()
@@ -205,7 +222,8 @@ def test_a_quiet_timing_line_stops_a_running_segment_and_the_next_start(shards, 
     assert mod.segment_blocker(argparse.Namespace(block_process=["Game.exe"], lock_file=lock,
                                                   job_name="small-lm-study")) == "game.exe is running"
     assert mod.segment_blocker(argparse.Namespace(block_process=[], lock_file=None, job_name="x")) is None
-    # Once the segment has freed its own line, the next start of the task waits while the quiet timing line holds.
+    # Once the segment has freed its own line, the next start of the task waits while the quiet timing line holds,
+    # through lock_blocker, which held any busy line before this change too.
     lock.write_text(lock.read_text(encoding="utf-8")
                     + f"free small-lm-study {datetime.now():%Y-%m-%d %H:%M} CST training segment done\n", encoding="utf-8")
     assert run_script(mod, tmp_path, big_shard, "--lock-file", str(lock), "--idle-minutes", "0") == mod.NOT_STARTED
