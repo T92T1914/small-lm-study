@@ -269,3 +269,74 @@ def test_the_script_prints_a_row_and_a_comparison_from_the_samples(tmp_path, cap
     assert out["against"] == "b" and all(c["difference"] == 0 for c in out["comparisons"])
     other = write_scoring(tmp_path, "c", HAND, task="piqa")
     assert script.main([str(a), "--against", str(other)]) == 2
+
+
+# Amendment 6's chance label.
+
+PROTOCOL_TEXT = (ROOT / "PROTOCOL.md").read_text(encoding="utf-8")
+
+
+def winogrande(correct, n=1267):
+    """A two choice set with the first `correct` questions answered right."""
+    return [mc(i, [-1.0, -2.0] if i < correct else [-2.0, -1.0], [1, 1], 0, task="winogrande", acc=float(i < correct))
+            for i in range(n)]
+
+
+def outside_at_half(k, n):
+    """Whether 1/2 lies outside the exact interval of k of n, by exact integers.
+
+    The lower end of the interval is above 1/2 exactly when k or more right answers have probability below
+    2.5% at an accuracy of 1/2, and the upper end below 1/2 when k or fewer do. Neither tail can equal
+    1/40 exactly, since 2^n has no factor of 5.
+    """
+    at_least = sum(math.comb(n, i) for i in range(k, n + 1))
+    at_most = sum(math.comb(n, i) for i in range(0, k + 1))
+    return 40 * at_least < 2 ** n or 40 * at_most < 2 ** n
+
+
+def test_the_chance_label_follows_the_protocol_block_and_the_table():
+    from slm.protocol import machine_block
+
+    block = machine_block()
+    assert block["chance_label"] == {"tasks": evalstats.CHANCE_LABELED, "interval": "clopper_pearson",
+                                     "level": evalstats.CHANCE_INTERVAL_LEVEL}
+    for task, metric in evalstats.CHANCE_LABELED.items():
+        assert block["evaluation"]["tasks"][task]["metrics"] == [metric]
+
+
+def test_a_winogrande_score_is_at_chance_inside_the_exact_interval_and_not_just_outside_it():
+    n = 1267
+    edge = next(k for k in range(n // 2, n) if outside_at_half(k, n))
+    # The protocol gives the same range as counts of right answers.
+    assert f"{n - edge + 1} to {edge - 1} of WinoGrande's 1,267 questions" in PROTOCOL_TEXT
+    for k, expected in ((634, True), (edge - 1, True), (edge, False), (n - edge + 1, True), (n - edge, False)):
+        assert outside_at_half(k, n) is not expected
+        row = evalstats.summarize(winogrande(k), "winogrande", "acc")
+        assert row["chance"] == 0.5 and row["score"] == k / n
+        assert row["at_chance"] is expected, k
+        assert row["exact_low"] < row["score"] < row["exact_high"]
+
+
+def test_an_arc_challenge_label_matches_exact_arithmetic_at_every_count():
+    from fractions import Fraction
+
+    choices = [4] * 30 + [3] * 6 + [5] * 4
+    n = len(choices)
+    chance = evalstats.chance_level([mc(i, [-1.0] * m, [1] * m, 0) for i, m in enumerate(choices)])
+    p = Fraction(chance)
+    for k in range(n + 1):
+        samples = [mc(i, ([-1.0, -2.0] if i < k else [-2.0, -1.0]) + [-3.0] * (m - 2), [1] * m, 0,
+                      task="arc_challenge", acc_norm=float(i < k)) for i, m in enumerate(choices)]
+        row = evalstats.summarize(samples, "arc_challenge", "acc_norm")
+        assert row["chance"] == chance
+        at_least = sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1))
+        at_most = sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(0, k + 1))
+        assert row["at_chance"] is (at_least >= Fraction(1, 40) and at_most >= Fraction(1, 40)), k
+
+
+def test_only_the_labeled_set_and_metric_get_a_chance_label():
+    for row in (evalstats.summarize(HAND, "hellaswag", "acc"),
+                evalstats.summarize(winogrande(700, n=20 * 50), "winogrande", "gold_loglik")):
+        assert row["at_chance"] is None and row["exact_low"] is None and row["exact_high"] is None
+    arc = [mc(i, [-1.0, -2.0, -3.0, -4.0], [1, 1, 1, 1], 0, task="arc_challenge", acc=1.0) for i in range(10)]
+    assert evalstats.summarize(arc, "arc_challenge", "acc")["at_chance"] is None

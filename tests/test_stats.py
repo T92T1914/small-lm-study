@@ -119,3 +119,33 @@ def test_bootstrap_keeps_pairs_together_and_repeats_with_its_seed():
     assert r1.ratio == pytest.approx(x.mean() / y.mean())
     wide = bootstrap_ratio_of_means(x, y, level=1 - 0.05 / 4)  # Holm's level for four heads
     assert wide.low < r1.low and wide.high > r1.high
+
+
+def test_clopper_pearson_matches_closed_forms_and_a_table_value():
+    from slm.stats import clopper_pearson_interval
+
+    n = 10
+    # At 0, 1, n - 1 and n right answers the tail or its complement has one term, so the end has a closed form.
+    assert clopper_pearson_interval(0, n) == (0.0, pytest.approx(1 - 0.025 ** (1 / n), rel=1e-12))
+    assert clopper_pearson_interval(n, n) == (pytest.approx(0.025 ** (1 / n), rel=1e-12), 1.0)
+    assert clopper_pearson_interval(1, n)[0] == pytest.approx(1 - 0.975 ** (1 / n), rel=1e-12)
+    assert clopper_pearson_interval(n - 1, n)[1] == pytest.approx(0.975 ** (1 / n), rel=1e-12)
+    # To four places, 5 of 10 gives 0.1871 to 0.8129.
+    assert clopper_pearson_interval(5, 10) == pytest.approx((0.1871, 0.8129), abs=5e-5)
+    for bad in ((11, 10), (-1, 10), (0, 0)):
+        with pytest.raises(ValueError):
+            clopper_pearson_interval(*bad)
+    with pytest.raises(ValueError):
+        clopper_pearson_interval(3, 10, level=1.0)
+
+
+def test_each_end_of_the_clopper_pearson_interval_leaves_two_and_a_half_percent_in_its_tail():
+    from slm.stats import clopper_pearson_interval
+
+    n = 40
+    for k in range(1, n):
+        low, high = clopper_pearson_interval(k, n)
+        at_least = math.fsum(math.comb(n, i) * low ** i * (1 - low) ** (n - i) for i in range(k, n + 1))
+        at_most = math.fsum(math.comb(n, i) * high ** i * (1 - high) ** (n - i) for i in range(0, k + 1))
+        assert at_least == pytest.approx(0.025, rel=1e-9) and at_most == pytest.approx(0.025, rel=1e-9), k
+        assert low < k / n < high
