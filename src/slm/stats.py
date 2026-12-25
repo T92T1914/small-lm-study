@@ -14,8 +14,11 @@ fixes. Sections 2 and 4 of the paper were read on December 23, 2026.
   included, under the square root and over n (equation 8).
 
 A single score on a set of fewer than 300 items gets a Wilson interval
-(Wilson 1927, doi 10.1080/01621459.1927.10502953). Holm's step down method
-(Holm 1979, doi 10.2307/4615733) corrects a family of tests. The ratio of
+(Wilson 1927, doi 10.1080/01621459.1927.10502953). The chance label of
+amendment 6 uses the exact interval of Clopper and Pearson (1934, doi
+10.1093/biomet/26.4.404), found from binomial tails summed in log space.
+Holm's step down method (Holm 1979, doi 10.2307/4615733) corrects a family
+of tests. The ratio of
 means that H5 uses gets a percentile interval from a seeded bootstrap of the
 pairs.
 """
@@ -128,6 +131,46 @@ def wilson_interval(correct: int, n: int, level: float = 0.95) -> tuple[float, f
     # At 0 or n correct the exact bound is 0 or 1, which the subtraction misses by a rounding error.
     low = 0.0 if correct == 0 else centre - half
     high = 1.0 if correct == n else centre + half
+    return low, high
+
+
+def _binomial_sum(log_coef: Sequence[float], n: int, p: float, lo: int, hi: int) -> float:
+    """P(lo <= X <= hi) for X binomial with n trials and success probability p, with 0 < p < 1."""
+    lp, lq = math.log(p), math.log1p(-p)
+    terms = [log_coef[i] + i * lp + (n - i) * lq for i in range(lo, hi + 1)]
+    top = max(terms)
+    return math.exp(top) * math.fsum(math.exp(t - top) for t in terms)
+
+
+def _bisect(f, target: float, increasing: bool) -> float:
+    """The p in (0, 1) where a monotone f crosses target, the bracket halved 80 times."""
+    lo, hi = 0.0, 1.0
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        if (f(mid) < target) == increasing:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def clopper_pearson_interval(correct: int, n: int, level: float = 0.95) -> tuple[float, float]:
+    """The exact interval for a proportion of correct answers (Clopper and Pearson 1934).
+
+    The lower end is the accuracy at which n questions give `correct` or more
+    right answers with probability (1 - level) / 2, and the upper end the
+    accuracy at which they give `correct` or fewer with that probability. At
+    0 correct the lower end is 0, and at n correct the upper end is 1. Its
+    coverage is at least `level` at every true accuracy.
+    """
+    if n <= 0 or not 0 <= correct <= n:
+        raise ValueError("need 0 <= correct <= n and n > 0")
+    if not 0 < level < 1:
+        raise ValueError("the level must lie strictly between 0 and 1")
+    tail = (1 - level) / 2
+    log_coef = [math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) for i in range(n + 1)]
+    low = 0.0 if correct == 0 else _bisect(lambda p: _binomial_sum(log_coef, n, p, correct, n), tail, True)
+    high = 1.0 if correct == n else _bisect(lambda p: _binomial_sum(log_coef, n, p, 0, correct), tail, False)
     return low, high
 
 

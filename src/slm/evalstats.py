@@ -12,7 +12,10 @@ figure chapter 6 reports comes from it and not from the harness's summary:
 - The continuous metric is the mean log likelihood of the right answer, and
   for a cloze task the perplexity is the exponential of minus that mean.
 - The chance level is the mean over questions of one over the number of
-  choices. A cloze task has none.
+  choices. A cloze task has none. Under amendment 6, a WinoGrande `acc` or
+  ARC-Challenge `acc_norm` score is labeled at chance when the exact Clopper
+  Pearson 95% interval of the accuracy holds the chance level, the ends
+  included.
 - A score's standard error is the standard error of the mean over questions,
   clustered by subject for MMLU, and a set of fewer than 300 questions also
   gets a Wilson interval, as `slm.stats` computes them.
@@ -49,6 +52,10 @@ METRICS = ("acc", "acc_norm", "gold_loglik")
 CLUSTERED_TASKS = frozenset({"mmlu_continuation"})
 # Chapter 6: "A set with fewer than 300 items uses a Wilson interval for a single score."
 WILSON_BELOW = 300
+# Amendment 6: the sets labeled at chance, each with the metric of its row in chapter 6's table, and the level of
+# the exact interval that decides the label.
+CHANCE_LABELED = {"winogrande": "acc", "arc_challenge": "acc_norm"}
+CHANCE_INTERVAL_LEVEL = 0.95
 # Chapter 4, H2: the lower end of the 95% interval of the paired difference is above minus 1.5 points.
 H2_MARGIN = -0.015
 H2_LEVEL = 0.95
@@ -173,6 +180,9 @@ def summarize(samples: Sequence[dict[str, Any]], task: str, metric: str) -> dict
         "clusters": len(set(clusters)) if clusters is not None else None,
         "wilson_low": None,
         "wilson_high": None,
+        "exact_low": None,
+        "exact_high": None,
+        "at_chance": None,
         "gold_loglik": float(gold.mean()),
         "gold_loglik_se": _se(gold, clusters),
         "perplexity": None,
@@ -181,6 +191,10 @@ def summarize(samples: Sequence[dict[str, Any]], task: str, metric: str) -> dict
         row["wilson_low"], row["wilson_high"] = stats.wilson_interval(int(scores.sum()), len(samples))
     if chance is None:
         row["perplexity"] = math.exp(-row["gold_loglik"])
+    if CHANCE_LABELED.get(task) == metric and chance is not None:
+        low, high = stats.clopper_pearson_interval(int(scores.sum()), len(samples), CHANCE_INTERVAL_LEVEL)
+        row["exact_low"], row["exact_high"] = low, high
+        row["at_chance"] = low <= chance <= high
     return row
 
 
