@@ -158,6 +158,10 @@ FIXED = [
      None, 1),
     ("20 MB per second", "the download throttle's default in scripts/download_data.py",
      lambda: 'default=20.0, help="throttle in MB per second"' in (REPO_ROOT / "scripts/download_data.py").read_text(encoding="utf-8"), 1),
+    ("bfloat16", "the name of the number format the runner saves the induction study's weights in",
+     lambda: "bfloat16" in (REPO_ROOT / "scripts/train.py").read_text(encoding="utf-8"), 1),
+    ("`--idle-minutes 0`", "the runner's flag value that turns off its idle check, a design value of scripts/train.py",
+     lambda: "if args.idle_minutes > 0:" in (REPO_ROOT / "scripts/train.py").read_text(encoding="utf-8"), 1),
 ]
 
 
