@@ -76,6 +76,26 @@ def no_other_set_flagged() -> bool:
                if (corpus, name) != ("fineweb-edu", "sciq"))
 
 
+FIRST_SWEEP_RUN = "sweep-S1-seed0.json"
+
+
+def protocol_parameters(size: str) -> int:
+    match = re.search(rf"^\| {size} \| \d+ \| \d+ \| \d+ \| ([\d,]+) \|", protocol(), re.M)
+    assert match, size
+    return int(match.group(1).replace(",", ""))
+
+
+def first_sweep_run() -> str:
+    """The first sweep run as the README states it, or a mismatch when its validation is not the whole shard."""
+    run = results(FIRST_SWEEP_RUN)
+    final = run["final_validation"]
+    if (final["shard"], final["tokens"], final["step"]) != ("fineweb_val_000000.bin", 99_999_999, run["steps"]):
+        return "a run validated on something other than the whole shard"
+    return (f"{final['loss']:.4f} nats per token over the whole FineWeb validation shard after "
+            f"{run['tokens'] / 1e9:.3f} billion tokens, {round(run['tokens'] / protocol_parameters('S1'))} tokens per "
+            f"parameter")
+
+
 def lock_pin(package: str) -> str:
     text = (REPO_ROOT / "requirements.lock").read_text(encoding="utf-8")
     match = re.search(rf"^{re.escape(package)}==([^\s;]+)", text, re.M)
@@ -107,6 +127,8 @@ MEASURED = [
     ("with 90 of its 1,000 test items sharing a 13 gram with the training text",
      lambda: f"with {sciq_edu()['overlapping']} of its {sciq_edu()['items']:,} test items sharing a "
              f"{contamination()['n']} gram with the training text"),
+    ("4.8607 nats per token over the whole FineWeb validation shard after 0.607 billion tokens, 20 tokens per parameter",
+     first_sweep_run),
     ("finds no other set above 5% in either corpus",
      lambda: f"finds no other set above {percent(contamination()['flag_fraction'])} in either corpus"
              if no_other_set_flagged() and flagged(sciq_edu()) else "the flagged sets changed"),
@@ -127,7 +149,12 @@ FIXED = [
     ("H5", "the name of a hypothesis in the protocol",
      lambda: "**H5.**" in protocol(), None),
     ("Windows 11", "the name of the operating system", lambda: throughput()["environment"]["os"].startswith("Windows-11-"), None),
-    ("December 2026", "a date", None, None),
+    ("December 25, 2026", "the date this account of the repository was written", None, 1),
+    ("30.3 million parameters", "the design size of the smallest sweep model, N = 30,339,456 at vocabulary 50,257 "
+     "in the protocol, the shape the first sweep run trained",
+     lambda: round(protocol_parameters("S1") / 1e6, 1) == 30.3
+     and results(FIRST_SWEEP_RUN)["config"]["model"]["n_layer"] == 6
+     and results(FIRST_SWEEP_RUN)["config"]["model"]["n_embd"] == 384, 1),
     ("December 23, 2026", "the date of the measured run and the scan",
      lambda: throughput()["environment"]["recorded_at"].startswith("2026-12-23")
      and contamination()["environment"]["recorded_at"].startswith("2026-12-23"), None),
@@ -140,7 +167,7 @@ FIXED = [
     ("2.5 billion tokens", "the FineWeb-Edu arm's design size, 2.489B tokens in the protocol, rounded",
      lambda: "for 2.489B tokens" in protocol(), 1),
     ("13 gram", "the overlap length the protocol fixes for the contamination scan",
-     lambda: "word 13 grams" in protocol() and contamination()["n"] == 13, 4),
+     lambda: "word 13 grams" in protocol() and contamination()["n"] == 13, 5),
     ("about 3.29", "llm.c's reported validation loss after 10B tokens, a reference from elsewhere the protocol names",
      lambda: "the loss of about 3.29 that llm.c reports" in protocol(), 1),
     ("Python 3.13", "the interpreter the environment is built on",

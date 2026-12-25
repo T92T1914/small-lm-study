@@ -33,6 +33,13 @@ chapter 3. The secondary fit L(C) = E + K / C^gamma over the four runs at 20
 tokens per parameter, with C = 6ND, uses the same objective, optimizer and
 rules, with k = log K on the grid of a and gamma on the grid of alpha. It
 gives a point prediction only.
+
+Amendment 5 adds an exploratory coupled fit, L(N, D) = E + (A / N^alpha +
+B / D^beta)^k, at each of the fixed exponents k = 0.31, 0.38 and 0.45 from
+Videau and colleagues (2026, doi:10.48550/arXiv.2608.07222). With u the log
+of A / N^alpha + B / D^beta, the predicted log loss is LSE(k u, e). It uses
+the primary fit's parameters, objective, grid, optimizer and stopping rules,
+on all six runs, with no leave one out refits. No hypothesis rests on it.
 """
 
 from __future__ import annotations
@@ -53,6 +60,8 @@ A_GRID = (0.0, 5.0, 10.0, 15.0, 20.0, 25.0)
 B_GRID = A_GRID
 PRIMARY_NAMES = ("a", "b", "e", "alpha", "beta")
 COMPUTE_NAMES = ("k", "e", "gamma")
+# Amendment 5: the fixed exponents of the exploratory coupled fit.
+COUPLED_K = (0.31, 0.38, 0.45)
 
 BATCH_TOKENS = 524_288
 # The sweep of chapter 2: size, parameters N with both embeddings and every
@@ -178,6 +187,38 @@ def _compute(theta, log_c, log_loss, delta):
     resid = lse - log_loss
     h = np.clip(resid, -delta, delta)
     grad = np.stack([(h * w1).sum(1), (h * w2).sum(1), -(h * w1 * log_c).sum(1)], axis=1)
+    return huber(resid, delta).sum(1), grad
+
+
+def coupled_objective_fn(runs: Sequence[Run], k: float, delta: float = HUBER_DELTA
+                         ) -> Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    """The summed Huber objective of the coupled form at a fixed k, as a function of rows theta = (a, b, e, alpha, beta)."""
+    if not k > 0:
+        raise ValueError("the coupled exponent k must be positive")
+    log_n = np.log([r.n for r in runs])[None, :]
+    log_d = np.log([r.d for r in runs])[None, :]
+    log_loss = np.log([r.loss for r in runs])[None, :]
+    return lambda theta: _coupled(np.atleast_2d(theta), k, log_n, log_d, log_loss, delta)
+
+
+def coupled_objective(theta: np.ndarray, runs: Sequence[Run], k: float, delta: float = HUBER_DELTA
+                      ) -> tuple[np.ndarray, np.ndarray]:
+    """The summed Huber objective of the coupled form at a fixed k and its gradient for each row of theta."""
+    return coupled_objective_fn(runs, k, delta)(theta)
+
+
+def _coupled(theta, k, log_n, log_d, log_loss, delta):
+    a, b, e, alpha, beta = (theta[:, i:i + 1] for i in range(5))
+    t1, t2 = a - alpha * log_n, b - beta * log_d
+    u, (w1, w2) = _lse_weights([t1, t2])  # u is the log of A / N^alpha + B / D^beta
+    lse, (v1, v2) = _lse_weights([k * u, np.broadcast_to(e, u.shape)])
+    resid = lse - log_loss
+    h = np.clip(resid, -delta, delta)
+    hu = h * k * v1  # the Huber derivative times the derivative of the predicted log loss in u
+    grad = np.stack([
+        (hu * w1).sum(1), (hu * w2).sum(1), (h * v2).sum(1),
+        -(hu * w1 * log_n).sum(1), -(hu * w2 * log_d).sum(1),
+    ], axis=1)
     return huber(resid, delta).sum(1), grad
 
 
@@ -335,6 +376,12 @@ def primary_predict(theta: Sequence[float], n: float, d: float) -> float:
     return _exp(float(np.logaddexp.reduce([a - alpha * math.log(n), b - beta * math.log(d), e])))
 
 
+def coupled_predict(theta: Sequence[float], k: float, n: float, d: float) -> float:
+    a, b, e, alpha, beta = (float(v) for v in theta)
+    u = float(np.logaddexp(a - alpha * math.log(n), b - beta * math.log(d)))
+    return _exp(float(np.logaddexp(k * u, e)))
+
+
 def compute_predict(theta: Sequence[float], c: float) -> float:
     k, e, gamma = (float(v) for v in theta)
     return _exp(float(np.logaddexp(k - gamma * math.log(c), e)))
@@ -407,6 +454,14 @@ def fit_primary(runs: Sequence[Run], *, n: float = MAIN_RUN_N, d: float = MAIN_R
     start = primary_grid() if grid is None else grid
     result = lbfgs(primary_objective_fn(runs), start, max_iter=max_iter)
     return _keep_best(result, PRIMARY_NAMES, runs, lambda th: primary_predict(th, n, d))
+
+
+def fit_coupled(runs: Sequence[Run], k: float, *, n: float = MAIN_RUN_N, d: float = MAIN_RUN_D,
+                grid: np.ndarray | None = None, max_iter: int = MAX_ITER) -> Fit:
+    """Fit the coupled form at a fixed k from every point of the primary grid and keep the lowest objective."""
+    start = primary_grid() if grid is None else grid
+    result = lbfgs(coupled_objective_fn(runs, k), start, max_iter=max_iter)
+    return _keep_best(result, PRIMARY_NAMES, runs, lambda th: coupled_predict(th, k, n, d))
 
 
 def fit_compute(runs: Sequence[Run], *, c: float = 6.0 * MAIN_RUN_N * MAIN_RUN_D,

@@ -15,6 +15,15 @@ nothing else and touches no lock. The exit code is 0 when the run finished,
 3 when the segment stopped early and should be started again later, 4 when
 it did not start, and 1 when an error ended it, with the error printed.
 
+A start that another job's busy line alone holds back appends a waiting
+line to the lock file, a new one at each try, so other jobs can see the run
+wants the next turn. A start held back by a check on the machine's user
+(recent input, the console session, a named process, or an input time or a
+process list that cannot be read), with the lock or without it, appends no
+waiting line, and if the run's own waiting line still holds, it appends a free line
+that gives the place back. A start held back only by a waiting line of a job
+it defers to, or by its own setup, leaves the lock file as it is.
+
 With `--val-shard` the run logs the validation loss over the shard's first
 10,485,760 tokens every 250 steps, from step 0, and at its last step the loss
 over the whole shard, every token but the first as a target. With
@@ -43,11 +52,13 @@ import sys
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from slm.envrecord import RESULTS_DIR, environment_record, git_revision, platform_kind, write_results  # noqa: E402
 from slm.machine import (  # noqa: E402
-    LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, quiet_timing_blocker, running_processes,
+    LOCK_HOURS, append_lock, idle_seconds, in_console_session, keep_place, lock_blocker, quiet_timing_blocker,
+    running_processes,
 )
 from slm.model import GPTConfig  # noqa: E402
 from slm.protocol import base_version, induction_checkpoint_steps, machine_block  # noqa: E402
@@ -112,8 +123,57 @@ def installed_triton() -> str | None:
         return None
 
 
-def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
-    """Why the segment may not start, or None."""
+class StartCheck(NamedTuple):
+    """What keeps a segment from starting. A field is None, or False, when its check passed."""
+
+    setup: str | None = None  # the run cannot start on this machine, with these shards or these flags
+    lock: str | None = None  # another job holds the lock, or a job the run defers to waits first
+    busy: bool = False  # the lock refuses because of another job's busy line
+    user: str | None = None  # the user's input, the console session or a named process
+
+    def reason(self) -> str | None:
+        return ", and ".join(why for why in (self.setup, self.lock, self.user) if why) or None
+
+
+def preflight(args, cfg: TrainConfig, shards: list[Path]) -> StartCheck:
+    """What keeps the segment from starting.
+
+    A run that cannot start on this machine or these shards is refused before
+    the lock is read. Otherwise the lock and the machine's user are both
+    checked, so the caller can tell a start that only a busy line holds back.
+    """
+    why = setup_blocker(args, cfg, shards)
+    if why:
+        return StartCheck(setup=why)
+    held, busy = None, False
+    if args.lock_file:
+        held = lock_blocker(args.lock_file, args.job_name, args.defer_to)
+        # Without the jobs it defers to, only another job's busy line can refuse.
+        busy = held is not None and lock_blocker(args.lock_file, args.job_name) is not None
+    return StartCheck(lock=held, busy=busy, user=user_blocker(args))
+
+
+def mark_place(args, check: StartCheck, log) -> None:
+    """Keep or give back the run's place for the lock after a start that did not begin, as the module docstring says."""
+    if check.setup:
+        return
+    if check.user:
+        wants, note = False, f"gives its place back, {check.user}"
+    elif check.busy:
+        wants, note = True, f"training segment {args.size} to step {args.steps}, up to {args.max_minutes:g} minutes"
+    else:
+        return  # a job the run defers to waits first, and the run's own place stays as it is
+    try:
+        state = keep_place(args.lock_file, args.job_name, wants, note)
+    except OSError as exc:
+        log(f"the lock file could not be written ({exc.__class__.__name__})")
+        return
+    if state:
+        log(f"wrote a {state} line to the lock file")
+
+
+def setup_blocker(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
+    """Why this run cannot start on this machine with these shards and flags, or None."""
     if not shards:
         return "no training shards were given"
     import torch
@@ -137,10 +197,11 @@ def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
     need = cfg.total_steps * cfg.accumulation
     if have < need:
         return f"the shards hold {have} micro batches and the run needs {need}"
-    if args.lock_file:
-        blocker = lock_blocker(args.lock_file, args.job_name, args.defer_to)
-        if blocker:
-            return blocker
+    return None
+
+
+def user_blocker(args) -> str | None:
+    """Why the machine's user keeps the segment back: recent input, a session whose input would mislead, or a process."""
     if args.idle_minutes > 0:
         if in_console_session() is not True:
             return "this process does not run in the console session, so the last input time would mislead"
@@ -235,9 +296,11 @@ def main(argv: list[str] | None = None) -> int:
         log(f"already finished at step {done}, nothing to do")
         write_run_results(args.checkpoint, results_name, log)
         return FINISHED
-    why_not = preflight(args, cfg, shards)
-    if why_not:
-        log(f"not started: {why_not}")
+    check = preflight(args, cfg, shards)
+    if check.reason():
+        log(f"not started: {check.reason()}")
+        if args.lock_file:
+            mark_place(args, check, log)
         return NOT_STARTED
     # The stop rule starts its clock and its input watch before anything slow happens.
     stop = StopRule(max_seconds=args.max_minutes * 60, idle=idle_seconds if args.idle_minutes > 0 else None,
