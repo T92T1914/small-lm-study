@@ -154,6 +154,8 @@ FIXED = [
     ("24 GB of memory", "the card's memory", None, 1),
     ("about 26 GB", "the downloaded shard sizes the two data cards record, 20.7 GB and 5.2 GB",
      lambda: round(doc_gigabytes("docs/data/fineweb.md") + doc_gigabytes("docs/data/fineweb-edu.md")) == 26, 1),
+    ("(max-width: 700px)", "the page width below which the README shows the narrow edition of the figure",
+     None, 1),
     ("20 MB per second", "the download throttle's default in scripts/download_data.py",
      lambda: 'default=20.0, help="throttle in MB per second"' in (REPO_ROOT / "scripts/download_data.py").read_text(encoding="utf-8"), 1),
 ]

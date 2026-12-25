@@ -29,7 +29,14 @@ For the main run, the reference points are a validation loss of about 3.29 after
 | 7 | Evaluation against the three public baselines and the contamination report | In progress. The paired statistics are in `src/slm/stats.py` with hand checked tests. The contamination scan flags SciQ for the FineWeb-Edu arm, with 90 of its 1,000 test items sharing a 13 gram with the training text, most of them in the support passage shown with each question, and finds no other set above 5% in either corpus ([scan](docs/data/eval-sets.md#contamination-scan)). The harness is pinned in the protocol as `lm_eval` 0.4.13, with the three baselines at fixed Hub commits, and the [scoring script](docs/scoring.md) asks the test set guard for each scoring before the harness reads a held out split, then logs each question's log likelihoods and hashes without its text. A test recomputes every measured number in this README from the committed results files, and fails on any other number that is not listed with its reason, such as a model name, a date or a design value. No model has been scored yet |
 | 8 | Fine tuning | Not started |
 | 9 | Induction head study | In progress. The induction score and the activation patching test of H5 are in `src/slm/induction.py`, checked on a model whose induction circuit is built by hand, where the induction head recovers the whole patching metric and two random heads recover none of it ([induction and patching](docs/induction-patching.md)). A bump in the training loss is defined in the protocol before any main run loss exists, and the rule that finds its step range is tested on planted bumps ([loss bump](docs/loss-bump.md)). The two layer attention only model is defined and has not been trained |
-| 10 | Model card, figures and reproduction commands | Not started |
+| 10 | Model card, figures and reproduction commands | In progress. The first figure, the measured throughput beside its prediction, is drawn from its results file with a receipt that a test checks. The model card and the other figures wait on the runs |
+
+The figure sets the measured training throughput of each sweep size beside the prediction committed before the run. It is drawn from the results file by `scripts/draw_figures.py`, as the section on figures below describes.
+
+<picture>
+  <source media="(max-width: 700px)" srcset="figures/throughput-narrow.png">
+  <img src="figures/throughput-wide.png" alt="Measured training throughput of the four sweep sizes, each beside the prediction committed before the run">
+</picture>
 
 ## Environment
 
@@ -53,6 +60,17 @@ python scripts/hash_eval_sets.py
 ```
 
 Each command checks every file against the SHA-256 the Hugging Face Hub records and writes the hashes under `data/hashes/`, so `git diff` shows any change from the committed copies.
+
+## Figures
+
+Every figure is drawn by code from a committed results file and never edited by hand. The type is Inter, which the first command downloads from its official release and checks against pinned hashes.
+
+```
+python scripts/draw_figures.py fetch-fonts
+python scripts/draw_figures.py draw
+```
+
+Each figure comes in a wide and a narrow edition, as PNG and as SVG with its text drawn as outlines. A receipt beside it in `figures/` records the hashes of its results file, the drawing code, the fonts and every output, and a test fails when a committed figure no longer matches them.
 
 ## Hardware
 

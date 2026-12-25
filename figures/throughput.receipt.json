@@ -1,0 +1,30 @@
+{
+  "source": {
+    "path": "results/throughput-2026-12-23.json",
+    "sha256": "9ce065285ce227aee00eaf43737145ca1547e7b5b9bcb906fd19e82b392b239f"
+  },
+  "renderer": {
+    "files": [
+      "src/slm/figures.py",
+      "scripts/draw_figures.py"
+    ],
+    "sha256": "8367e268834b5f7809e8f8ce64b09d8526963c5a498d25a589750c7b40b2bb37",
+    "matplotlib": "3.11.2",
+    "pillow": "13.0.0"
+  },
+  "fonts": {
+    "Inter-Regular.ttf": "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82",
+    "Inter-SemiBold.ttf": "78a843fade9d4612a5567302fb595b56976eb5fcebf4fea5a5912d638bafcde3",
+    "Inter-Bold.ttf": "288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f"
+  },
+  "font_release": {
+    "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
+    "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
+  },
+  "outputs": {
+    "figures/throughput-narrow.png": "dbdb16827c33649b7e483a22c9adcf7e33ae283c8150b46e2050e25313035fc0",
+    "figures/throughput-narrow.svg": "2a8a9d77c91a55085e3aaa5ef7ca59d66a680fd6db9a74d57ef4840a1db9130e",
+    "figures/throughput-wide.png": "bd01a0450f97f8e48c363d67ba98216a6b389d7a9498d86e605de05484c98f88",
+    "figures/throughput-wide.svg": "a99c68a8d9533ed4ccea29c2c770286b0c66a1c3e0f0eefb66df1e864da7b682"
+  }
+}

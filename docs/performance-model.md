@@ -65,6 +65,13 @@ The GEMM ceiling measured 160.6 TFLOPS on the square product of side 8192, again
 | S3 | 175,300 | 125,700 | 28.3% | 168,700 | 120,400 | 28.6% | 61% | 62% | 87% | 72% |
 | S4 | 118,200 | 92,000 | 22.2% | 113,500 | 88,200 | 22.3% | 62% | 63% | 89% | 76% |
 
+The figure shows the short window columns with the 95% interval of each measurement, which comes from the interval of the mean step time. `scripts/draw_figures.py` draws it from `results/throughput-2026-12-23.json`.
+
+<picture>
+  <source media="(max-width: 700px)" srcset="../figures/throughput-narrow.png">
+  <img src="../figures/throughput-wide.png" alt="Measured training throughput of the four sweep sizes, each beside the prediction committed before the run">
+</picture>
+
 The head share measured 86%, 91%, 87% and 76% of the ceiling at S1 to S4, against 85% predicted at every size, so no head prediction missed by more than 25%. At the measured end to end rate of S4, the main run of 9,890,693,120 tokens takes about 24.2 hours of training, against the predicted 31.2.
 
 Every miss over 25% and its reason:
