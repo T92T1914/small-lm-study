@@ -272,6 +272,32 @@ def publishable_reason(reason: object) -> bool:
     return isinstance(reason, str) and (reason in SEGMENT_REASONS or _LOCK_UNREADABLE.fullmatch(reason) is not None)
 
 
+# The two forms the runner wrote, until its change of December 25, 2026, for a stop that named something on the machine.
+_OLD_PROCESS_STOP = re.compile(r"[^,]+(?:, [^,]+)* is running")
+_OLD_QUIET_STOP = re.compile(r"\S+ asked for quiet timing at \d{2}:\d{2}")
+
+
+def stop_kind(reason: object) -> str | None:
+    """The kind of stop a segment's reason belongs to, or None when it fits no kind.
+
+    A publishable reason is its own kind. A runner from before the change of
+    December 25, 2026 recorded `<names> is running` for a segment stopped by a
+    process and `<job> asked for quiet timing at HH:MM` for one stopped by
+    another job's quiet timing, and those two forms map to their kinds. A run
+    records them for as long as its checkout keeps that runner, so the date
+    is no cutoff. Nothing else is guessed.
+    """
+    if publishable_reason(reason):
+        return str(reason)
+    if not isinstance(reason, str):
+        return None
+    if _OLD_QUIET_STOP.fullmatch(reason):
+        return QUIET_STOP
+    if _OLD_PROCESS_STOP.fullmatch(reason):
+        return PROCESS_STOP
+    return None
+
+
 @dataclass
 class StopRule:
     """When a segment must end: out of time, input from the machine's user, or a blocking process."""
@@ -463,12 +489,25 @@ def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callabl
     return why
 
 
-def run_results(checkpoint: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+REBUILD_RULE = "stop reasons that named what stopped a segment reduced to their kind"
+
+
+def run_results(checkpoint: Path, *, rebuilt_by: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The payload of a finished run's results file and the environment record of its last segment.
 
     Everything comes from the checkpoint's history, so the file can be
     written again after a crash without touching the card.
+
+    With `rebuilt_by`, the full hash of the commit doing it, the payload is
+    built again from a history whose segments still name what stopped them:
+    each such reason is replaced by its kind under `stop_kind`, and the
+    payload gains a `rebuilt` record with that commit and the segments that
+    changed. Every number and the checkpoint hash come from the same
+    checkpoint as before. A history with nothing to reduce is refused, so the
+    record never marks a file that the run itself could have written.
     """
+    if rebuilt_by is not None and not re.fullmatch(r"[0-9a-f]{40}", rebuilt_by):
+        raise ValueError("a rebuild must name the full hash of the commit doing it")
     state = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=False)
     if not state.get("history"):
         raise ValueError("the checkpoint holds no run history")
@@ -477,7 +516,19 @@ def run_results(checkpoint: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     del state
     if step < cfg["total_steps"] or not history["segments"]:
         raise ValueError("the run has not finished")
-    for n, segment in enumerate(history["segments"], 1):
+    segments, changed = history["segments"], []
+    if rebuilt_by is not None:
+        segments = [dict(s) for s in segments]
+        for n, segment in enumerate(segments, 1):
+            kind = stop_kind(segment.get("reason"))
+            if kind is None:
+                raise ValueError(f"segment {n} records a stop reason that fits no kind of stop")
+            if kind != segment.get("reason"):
+                segment["reason"] = kind
+                changed.append(n)
+        if not changed:
+            raise ValueError("no segment names what stopped it, so the run writes its own results file")
+    for n, segment in enumerate(segments, 1):
         if not publishable_reason(segment.get("reason")):
             raise ValueError(f"segment {n} records a stop reason that a results file may not publish")
     if history["final_validation"] is None:
@@ -508,6 +559,8 @@ def run_results(checkpoint: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         "mean_step_seconds": sum(seconds) / len(seconds) if seconds else None,
         "weights": history["weights"],
         "checkpoint_sha256": sha256_file(Path(checkpoint)),
-        "segments": history["segments"],
+        "segments": segments,
     }
+    if rebuilt_by is not None:
+        payload["rebuilt"] = {"commit": rebuilt_by, "segments": changed, "rule": REBUILD_RULE}
     return payload, environment

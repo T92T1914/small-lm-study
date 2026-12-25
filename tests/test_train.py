@@ -758,3 +758,122 @@ def test_a_results_file_is_refused_when_a_segment_names_what_stopped_it(long_sha
     assert not (tmp_path / "results" / "tiny.json").exists()
     out = capsys.readouterr().out
     assert "no results file: segment 1 records a stop reason" in out and "game" not in out
+
+
+def test_stop_kind_maps_the_two_old_forms_and_guesses_nothing_else():
+    from slm.train import PROCESS_STOP, QUIET_STOP, SEGMENT_REASONS, stop_kind
+
+    assert stop_kind("game.exe is running") == PROCESS_STOP
+    assert stop_kind("Game Two.exe, game.exe is running") == PROCESS_STOP
+    assert stop_kind("timer asked for quiet timing at 09:05") == QUIET_STOP
+    for reason in SEGMENT_REASONS | {"the lock file cannot be read (PermissionError)"}:
+        assert stop_kind(reason) == reason
+    for reason in ["planned stop", "is running", " is running", "timer asked for quiet timing", "", None, 4,
+                   "the lock file cannot be read (a b)", "timer asked for quiet timing at 9:05 today"]:
+        assert stop_kind(reason) is None, reason
+
+
+def legacy_checkpoint(long_shards, tmp_path, name, first_reason):
+    """A finished tiny run whose first segment recorded `first_reason`, as the runner from before December 25, 2026 recorded it."""
+    from slm.envrecord import environment_record
+    from slm.train import RunRecords
+
+    shards, val = long_shards
+    records = RunRecords(val_shard=val, val_every=50, val_tokens=32 * 8)
+    ckpt = tmp_path / name
+    first = Trainer(tiny_cfg(8), shards, device="cpu")
+    once = iter([first_reason])
+    stop = StopRule(max_seconds=1e9, blocked=lambda: next(once, None), blocked_every=0)
+    assert run_segment(first, ckpt, stop, log=lambda s: None, records=records,
+                       environment=environment_record()) == first_reason
+    second = Trainer(tiny_cfg(8), shards, device="cpu")
+    assert run_segment(second, ckpt, StopAt(second, -1), log=lambda s: None, records=records,
+                       environment=environment_record()) == "finished"
+    return ckpt
+
+
+def test_a_rebuilt_results_file_differs_from_the_run_s_own_only_in_the_reduced_reasons(long_shards, tmp_path):
+    from slm.train import PROCESS_STOP, REBUILD_RULE, run_results, sha256_file
+
+    ckpt = legacy_checkpoint(long_shards, tmp_path, "run.pt", "game.exe is running")
+    commit = "a" * 40
+    payload, environment = run_results(ckpt, rebuilt_by=commit)
+    assert "game" not in json.dumps(payload).lower()
+    assert [s["reason"] for s in payload["segments"]] == [PROCESS_STOP, "finished"]
+    assert payload["rebuilt"] == {"commit": commit, "segments": [1], "rule": REBUILD_RULE}
+    assert payload["checkpoint_sha256"] == sha256_file(ckpt)
+    # The same history written with the kind in the first place gives the same payload, the rebuild record aside.
+    state = torch.load(ckpt, map_location="cpu", weights_only=False)
+    state["history"]["segments"][0]["reason"] = PROCESS_STOP
+    torch.save(state, tmp_path / "kind.pt")
+    own, own_environment = run_results(tmp_path / "kind.pt")
+    assert own_environment == environment
+    skip = {"rebuilt", "checkpoint_sha256"}
+    assert {k: v for k, v in payload.items() if k not in skip} == {k: v for k, v in own.items() if k not in skip}
+    # The checkpoint itself is not changed by a rebuild.
+    assert torch.load(ckpt, map_location="cpu", weights_only=False)["history"]["segments"][0]["reason"] == \
+        "game.exe is running"
+    # Refusals: no full hash, nothing to reduce, a reason that fits no kind.
+    with pytest.raises(ValueError, match="full hash"):
+        run_results(ckpt, rebuilt_by="abc1234")
+    with pytest.raises(ValueError, match="no segment names what stopped it"):
+        run_results(tmp_path / "kind.pt", rebuilt_by=commit)
+    other = legacy_checkpoint(long_shards, tmp_path, "other.pt", "planned stop")
+    with pytest.raises(ValueError, match="segment 1 records a stop reason that fits no kind of stop"):
+        run_results(other, rebuilt_by=commit)
+
+
+def test_the_script_rebuilds_a_results_file_once_from_a_clean_checkout(long_shards, tmp_path, monkeypatch, capsys):
+    from slm.envrecord import validate_results
+
+    shards, val = long_shards
+    mod = load_script()
+    monkeypatch.setattr(mod, "RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setitem(mod.SIZES, "S1", TINY)
+    monkeypatch.setattr(mod, "TrainConfig", lambda **kw: TrainConfig(**kw, batch_tokens=4 * 32 * 2, micro_batch=4))
+    records = mod.RunRecords
+    monkeypatch.setattr(mod, "RunRecords", lambda **kw: records(**kw, val_tokens=256))
+    args = ["--size", "S1", "--steps", "3", "--shards", *map(str, shards), "--checkpoint", str(tmp_path / "c.pt"),
+            "--idle-minutes", "0", "--val-shard", str(val), "--results-name", "tiny"]
+    rebuild = [*args, "--rebuild-results"]
+    commit = "b" * 40
+    monkeypatch.setattr(mod, "git_revision", lambda: (commit, False))
+    assert mod.main(rebuild) == 1  # nothing trained yet
+    assert "does not hold the finished run" in capsys.readouterr().out
+
+    # The first segment stops as under the runner from before December 25, 2026, naming the process.
+    stop_rule = mod.StopRule
+    once = iter(["game.exe is running"])
+    monkeypatch.setattr(mod, "StopRule", lambda **kw: stop_rule(**{**kw, "blocked": lambda: next(once, None),
+                                                                   "blocked_every": 0}))
+    assert mod.main(args) == mod.STOPPED
+    monkeypatch.setattr(mod, "StopRule", stop_rule)
+    assert mod.main(args) == mod.FINISHED
+    assert not (tmp_path / "results" / "tiny.json").exists()  # the run's own writer refuses the old reason
+    capsys.readouterr()
+
+    monkeypatch.setattr(mod, "git_revision", lambda: (commit, True))
+    assert mod.main(rebuild) == 1
+    assert "tracked files differ from the commit" in capsys.readouterr().out
+
+    def no_git():
+        raise RuntimeError("git revision unavailable, so no environment record can be made")
+
+    monkeypatch.setattr(mod, "git_revision", no_git)
+    assert mod.main(rebuild) == 1
+    assert "no results file: git revision unavailable" in capsys.readouterr().out
+    assert not (tmp_path / "results" / "tiny.json").exists()
+
+    monkeypatch.setattr(mod, "git_revision", lambda: (commit, False))
+    assert mod.main(rebuild) == mod.FINISHED
+    assert "results rebuilt to" in capsys.readouterr().out
+    doc = json.loads((tmp_path / "results" / "tiny.json").read_text(encoding="utf-8"))
+    assert validate_results(doc) == []
+    assert doc["rebuilt"]["commit"] == commit and doc["rebuilt"]["segments"] == [1]
+    payload, environment = mod.run_results(tmp_path / "c.pt", rebuilt_by=commit)
+    assert doc == json.loads(json.dumps({"environment": environment, **payload}))  # the file is run_results, nothing added
+    assert "game" not in json.dumps(doc).lower()
+    written = (tmp_path / "results" / "tiny.json").read_bytes()
+    assert mod.main(rebuild) == 1  # an existing file is never overwritten
+    assert "already exists" in capsys.readouterr().out
+    assert (tmp_path / "results" / "tiny.json").read_bytes() == written

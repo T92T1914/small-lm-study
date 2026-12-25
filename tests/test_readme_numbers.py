@@ -77,6 +77,7 @@ def no_other_set_flagged() -> bool:
 
 
 FIRST_SWEEP_RUN = "sweep-S1-seed0.json"
+SECOND_SWEEP_RUN = "sweep-S1-80tpp-seed0.json"
 
 
 def protocol_parameters(size: str) -> int:
@@ -85,9 +86,12 @@ def protocol_parameters(size: str) -> int:
     return int(match.group(1).replace(",", ""))
 
 
-def first_sweep_run() -> str:
-    """The first sweep run as the README states it, or a mismatch when its validation is not the whole shard."""
-    run = results(FIRST_SWEEP_RUN)
+def s1_sweep_run(name: str) -> str:
+    """A sweep run of size S1 as the README states it, or a mismatch when its size or validation is another."""
+    run = results(name)
+    model = run["config"]["model"]
+    if (model["n_layer"], model["n_head"], model["n_embd"]) != (6, 6, 384):
+        return "a run of another size"
     final = run["final_validation"]
     if (final["shard"], final["tokens"], final["step"]) != ("fineweb_val_000000.bin", 99_999_999, run["steps"]):
         return "a run validated on something other than the whole shard"
@@ -128,7 +132,9 @@ MEASURED = [
      lambda: f"with {sciq_edu()['overlapping']} of its {sciq_edu()['items']:,} test items sharing a "
              f"{contamination()['n']} gram with the training text"),
     ("4.8607 nats per token over the whole FineWeb validation shard after 0.607 billion tokens, 20 tokens per parameter",
-     first_sweep_run),
+     lambda: s1_sweep_run(FIRST_SWEEP_RUN)),
+    ("4.0325 nats per token over the whole FineWeb validation shard after 2.427 billion tokens, 80 tokens per parameter",
+     lambda: s1_sweep_run(SECOND_SWEEP_RUN)),
     ("finds no other set above 5% in either corpus",
      lambda: f"finds no other set above {percent(contamination()['flag_fraction'])} in either corpus"
              if no_other_set_flagged() and flagged(sciq_edu()) else "the flagged sets changed"),
