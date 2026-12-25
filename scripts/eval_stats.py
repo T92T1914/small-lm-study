@@ -49,7 +49,9 @@ def main(argv: list[str] | None = None) -> int:
                   f"{other['task']} at {other['shots']} shots", file=sys.stderr)
             return 2
         out["against"] = other["model"]["name"]
-        out["comparisons"] = [evalstats.compare(samples, other_samples, task, m) for m in protocol_metrics(task)]
+        out["comparisons"] = [evalstats.compare(samples, other_samples, task, m, shots=doc["shots"],
+                                                 model_a=out["model"], model_b=out["against"])
+                              for m in protocol_metrics(task)]
     print(json.dumps(out, indent=2))
     return 0
 

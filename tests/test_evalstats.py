@@ -105,70 +105,120 @@ def test_mmlu_is_clustered_by_subject_and_other_tasks_are_not():
     assert flat["clustered_by_subject"] is False
 
 
+AB = {"shots": 0, "model_a": "a", "model_b": "b"}
+
+
 def test_two_models_pair_by_question_whatever_their_order():
-    # Model B gets only question 2 right, so the differences are 1, 0, -1, 0.
+    # Model B gets questions 2 and 3 right, so the differences are 1, 0, -1, -1.
     b = [mc(0, [-2.0, -1.0, -3.0, -4.0], [1, 1, 1, 1], 0),
          mc(1, [-2.0, -1.0, -3.0, -4.0], [1, 4, 1, 1], 0),
          mc(2, [-6.0, -4.0], [2, 6], 1),
-         mc(3, [-1.0, -1.0, -5.0], [3, 3, 3], 1)]
-    shuffled = b[:]
-    random.Random(7).shuffle(shuffled)
-    got = evalstats.compare(HAND, shuffled, "hellaswag", "acc")
+         mc(3, [-5.0, -1.0, -6.0], [3, 3, 3], 1)]
+    # Read by position, the reversed file would give model B the scores
+    # 1, 1, 0, 0 and the differences 0, -1, 0, 0, whose standard error differs.
+    got = evalstats.compare(HAND, b[::-1], "hellaswag", "acc", **AB)
     assert got["questions"] == 4
-    assert (got["score_a"], got["score_b"], got["difference"]) == (0.25, 0.25, 0.0)
-    # Differences 1, 0, -1, 0: squared deviations sum to 2, over 3, over 4.
-    assert got["se"] == pytest.approx(math.sqrt(2 / 3 / 4))
-    assert got["low"] == pytest.approx(-stats.Z95 * got["se"]) and got["high"] == pytest.approx(stats.Z95 * got["se"])
-    # Scores 1, 0, 0, 0 and 0, 0, 1, 0: covariance sum -0.25, each sum of squares 0.75.
-    assert got["correlation"] == pytest.approx(-1 / 3)
-    assert got["p_two_sided"] == 1.0
-    assert got == evalstats.compare(HAND, b, "hellaswag", "acc")
+    assert (got["score_a"], got["score_b"], got["difference"]) == (0.25, 0.5, -0.25)
+    # Differences 1, 0, -1, -1 about their mean -0.25: squared deviations sum to 2.75, over 3, over 4.
+    assert got["se"] == pytest.approx(math.sqrt(2.75 / 3 / 4))
+    assert got["low"] == pytest.approx(-0.25 - stats.Z95 * got["se"])
+    assert got["high"] == pytest.approx(-0.25 + stats.Z95 * got["se"])
+    # Scores 1, 0, 0, 0 and 0, 0, 1, 1: cross products sum to -0.5, sums of squares 0.75 and 1.
+    assert got["correlation"] == pytest.approx(-0.5 / math.sqrt(0.75))
+    assert got["p_two_sided"] == pytest.approx(stats.two_sided_p(-0.25, got["se"]))
+    assert (got["shots"], got["model_a"], got["model_b"]) == (0, "a", "b")
+    shuffled = b[:]
+    random.Random(3).shuffle(shuffled)
+    assert got == evalstats.compare(HAND, shuffled, "hellaswag", "acc", **AB)
+    assert got == evalstats.compare(HAND, b, "hellaswag", "acc", **AB)
+
+
+def test_an_mmlu_comparison_is_clustered_by_subject():
+    a = [mc(0, [-1.0, -2.0], [1, 1], 0, task="mmlu_a"), mc(1, [-1.0, -2.0], [1, 1], 0, task="mmlu_a"),
+         mc(0, [-1.0, -2.0], [1, 1], 1, task="mmlu_b"), mc(1, [-1.0, -2.0], [1, 1], 1, task="mmlu_b")]
+    b = [dict(s, filtered_resps=[[-3.0, False], [-2.0, False]]) for s in a[:2]] + [dict(s) for s in a[2:]]
+    got = evalstats.compare(a, b, "mmlu_continuation", "acc", **AB)
+    # Model B misses the first two questions, so the differences are 1, 1, 0, 0
+    # about their mean 0.5. Each subject's deviations
+    # sum to 1 or -1, so the clustered standard error is sqrt(1 + 1) / 4.
+    assert got["difference"] == 0.5
+    assert got["se"] == pytest.approx(math.sqrt(2) / 4)
+    assert got["clustered_by_subject"] is True
+    flat = evalstats.compare(a, b, "arc_easy", "acc", **AB)
+    assert flat["se"] == pytest.approx(math.sqrt(1 / 3 / 4))
 
 
 @pytest.mark.parametrize("change, message", [
     (lambda b: b.pop(), "different questions: 1 only in the first, 0 only in the second"),
     (lambda b: b.append(copy.deepcopy(b[0])), "appears twice"),
-    (lambda b: b[1].update(doc_hash="other"), "different document hashes"),
+    (lambda b: b[1].update(doc_hash="other"), "missing or different document hash"),
     (lambda b: b[1].update(gold=1), "different right choices"),
 ])
 def test_two_files_that_do_not_hold_the_same_questions_are_not_paired(change, message):
     b = copy.deepcopy(HAND)
     change(b)
     with pytest.raises(SamplesError, match=message):
-        evalstats.compare(HAND, b, "hellaswag", "acc")
+        evalstats.compare(HAND, b, "hellaswag", "acc", **AB)
 
 
-def h2_comparison(low):
-    return {"task": "hellaswag", "metric": "acc_norm", "level": 0.95, "low": low}
+def test_lines_without_a_document_hash_are_not_paired():
+    a = [dict(s, doc_hash=None) for s in HAND]
+    with pytest.raises(SamplesError, match="missing or different document hash"):
+        evalstats.compare(a, copy.deepcopy(a), "hellaswag", "acc", **AB)
+
+
+def h2_comparison(low, **change):
+    return {"task": "hellaswag", "metric": "acc_norm", "shots": 0, "level": 0.95, "low": low,
+            "model_a": "main", "model_b": "gpt2", **change}
 
 
 def test_h2_needs_the_lower_end_strictly_above_minus_one_and_a_half_points():
-    assert evalstats.decide_h2(h2_comparison(-0.0149))["supported"] is True
-    assert evalstats.decide_h2(h2_comparison(-0.015))["supported"] is False
-    assert evalstats.decide_h2(h2_comparison(-0.02))["supported"] is False
-    with pytest.raises(ValueError, match="H2 is decided on hellaswag acc_norm"):
-        evalstats.decide_h2({**h2_comparison(0.0), "metric": "acc"})
+    assert evalstats.decide_h2(h2_comparison(-0.0149), "main")["supported"] is True
+    assert evalstats.decide_h2(h2_comparison(-0.015), "main")["supported"] is False
+    assert evalstats.decide_h2(h2_comparison(-0.02), "main")["supported"] is False
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"metric": "acc"}, "H2 is decided on hellaswag acc_norm at 0 shot"),
+    ({"shots": 10}, "H2 is decided on hellaswag acc_norm at 0 shot"),
+    ({"model_a": "gpt2", "model_b": "main"}, "H2 compares main minus gpt2, not gpt2 minus main"),
+    ({"model_b": "pythia-160m"}, "H2 compares main minus gpt2"),
+])
+def test_h2_refuses_a_comparison_other_than_its_own(change, message):
+    with pytest.raises(ValueError, match=message):
+        evalstats.decide_h2(h2_comparison(0.0, **change), "main")
+
+
+def h3_comparison(task, metric, diff, p, **change):
+    return {"task": task, "metric": metric, "difference": diff, "p_two_sided": p, "shots": 0,
+            "model_a": "edu", "model_b": "fineweb", **change}
+
+
+def decide_h3(arc, mmlu):
+    return evalstats.decide_h3(arc, mmlu, edu_model="edu", fineweb_model="fineweb")
 
 
 def test_h3_applies_holm_over_its_two_metrics_and_needs_the_sign_to_favor_fineweb_edu():
-    def comp(task, metric, diff, p):
-        return {"task": task, "metric": metric, "difference": diff, "p_two_sided": p}
-
-    both = evalstats.decide_h3(comp("arc_easy", "acc_norm", 0.03, 0.03), comp("mmlu_continuation", "acc", 0.01, 0.02))
+    comp = h3_comparison
+    both = decide_h3(comp("arc_easy", "acc_norm", 0.03, 0.03), comp("mmlu_continuation", "acc", 0.01, 0.02))
     # Holm: 0.02 is at most 0.05 / 2, then 0.03 is at most 0.05 / 1.
     assert [m["rejected"] for m in both["metrics"]] == [True, True]
     assert [m["p_holm"] for m in both["metrics"]] == pytest.approx([0.04, 0.04])
     assert [m["favors_fineweb_edu"] for m in both["metrics"]] == [True, True]
     # The smallest p value, 0.03, is above 0.025, so neither test rejects.
-    none = evalstats.decide_h3(comp("arc_easy", "acc_norm", 0.03, 0.04), comp("mmlu_continuation", "acc", 0.01, 0.03))
+    none = decide_h3(comp("arc_easy", "acc_norm", 0.03, 0.04), comp("mmlu_continuation", "acc", 0.01, 0.03))
     assert [m["rejected"] for m in none["metrics"]] == [False, False]
-    # A rejected test with FineWeb ahead does not support H3.
-    against = evalstats.decide_h3(comp("arc_easy", "acc_norm", -0.03, 0.001),
-                                  comp("mmlu_continuation", "acc", 0.01, 0.5))
+    # A rejected test with FineWeb ahead does not favor FineWeb-Edu.
+    against = decide_h3(comp("arc_easy", "acc_norm", -0.03, 0.001), comp("mmlu_continuation", "acc", 0.01, 0.5))
     assert [m["rejected"] for m in against["metrics"]] == [True, False]
     assert [m["favors_fineweb_edu"] for m in against["metrics"]] == [False, False]
     with pytest.raises(ValueError, match="first comparison of H3"):
-        evalstats.decide_h3(comp("piqa", "acc_norm", 0, 1), comp("mmlu_continuation", "acc", 0, 1))
+        decide_h3(comp("piqa", "acc_norm", 0, 1), comp("mmlu_continuation", "acc", 0, 1))
+    with pytest.raises(ValueError, match="H3 compares edu minus fineweb at 0 shot, not fineweb minus edu"):
+        decide_h3(comp("arc_easy", "acc_norm", 0, 1, model_a="fineweb", model_b="edu"),
+                  comp("mmlu_continuation", "acc", 0, 1))
+    with pytest.raises(ValueError, match="at 0 shot, not edu minus fineweb at 5 shots"):
+        decide_h3(comp("arc_easy", "acc_norm", 0, 1), comp("mmlu_continuation", "acc", 0, 1, shots=5))
 
 
 def test_the_thresholds_are_the_ones_the_protocol_states():

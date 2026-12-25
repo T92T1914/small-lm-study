@@ -341,6 +341,8 @@ def test_chapter_6_statistics_from_the_samples_equal_the_harnesss_own(score, mad
     for metric in metrics:
         row = evalstats.summarize(samples, task, metric)
         assert row["score"] == pytest.approx(doc["results"][task][f"{metric},none"], abs=1e-12)
+        # A standard error of zero would match any formula, so the check needs a spread.
+        assert doc["results"][task][f"{metric}_stderr,none"] > 0
         assert row["se"] == pytest.approx(doc["results"][task][f"{metric}_stderr,none"], rel=1e-9)
     if task == "made_cloze":
         assert row["perplexity"] == pytest.approx(doc["results"][task]["perplexity,none"], rel=1e-12)

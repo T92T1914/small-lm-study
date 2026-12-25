@@ -25,8 +25,10 @@ Each recomputed accuracy is checked against the per question value the
 harness logged, so a samples file that the rules above do not reproduce is
 refused rather than reported.
 
-H2 and H3 are decided here from those comparisons, with the thresholds and
-the correction PROTOCOL.md chapters 4 and 5 fix.
+H2 is decided here from its comparison, and H3's two tests are run with the
+correction chapter 5 fixes. Each comparison carries the shot count and the
+two model names, so a comparison at the wrong shot count or in the wrong
+direction is refused rather than decided.
 """
 
 from __future__ import annotations
@@ -207,15 +209,15 @@ def pair(samples_a: Sequence[dict[str, Any]], samples_b: Sequence[dict[str, Any]
     keys = sorted(by_a)
     for k in keys:
         a, b = by_a[k], by_b[k]
-        if a.get("doc_hash") != b.get("doc_hash"):
-            raise SamplesError(f"question {k} has different document hashes in the two files")
+        if not a.get("doc_hash") or a.get("doc_hash") != b.get("doc_hash"):
+            raise SamplesError(f"question {k} has a missing or different document hash in the two files")
         if a.get("gold") != b.get("gold"):
             raise SamplesError(f"question {k} has different right choices in the two files")
     return [by_a[k] for k in keys], [by_b[k] for k in keys]
 
 
-def compare(samples_a: Sequence[dict[str, Any]], samples_b: Sequence[dict[str, Any]], task: str, metric: str,
-            level: float = 0.95) -> dict[str, Any]:
+def compare(samples_a: Sequence[dict[str, Any]], samples_b: Sequence[dict[str, Any]], task: str, metric: str, *,
+            shots: int, model_a: str, model_b: str, level: float = 0.95) -> dict[str, Any]:
     """Model A minus model B on the same questions, with chapter 6's paired statistics."""
     a, b = pair(samples_a, samples_b)
     clusters = _clusters(a, task)
@@ -223,6 +225,9 @@ def compare(samples_a: Sequence[dict[str, Any]], samples_b: Sequence[dict[str, A
     return {
         "task": task,
         "metric": metric,
+        "shots": shots,
+        "model_a": model_a,
+        "model_b": model_b,
         "questions": d.n,
         "score_a": d.mean_a,
         "score_b": d.mean_b,
@@ -237,21 +242,31 @@ def compare(samples_a: Sequence[dict[str, Any]], samples_b: Sequence[dict[str, A
     }
 
 
-def decide_h2(comparison: dict[str, Any]) -> dict[str, Any]:
+def decide_h2(comparison: dict[str, Any], this_model: str) -> dict[str, Any]:
     """H2 from the comparison of this model minus GPT-2 on HellaSwag `acc_norm` at 0 shot."""
-    if (comparison["task"], comparison["metric"], comparison["level"]) != ("hellaswag", "acc_norm", H2_LEVEL):
-        raise ValueError("H2 is decided on hellaswag acc_norm with a 95% interval")
+    key = (comparison["task"], comparison["metric"], comparison["shots"], comparison["level"])
+    if key != ("hellaswag", "acc_norm", 0, H2_LEVEL):
+        raise ValueError("H2 is decided on hellaswag acc_norm at 0 shot with a 95% interval")
+    if (comparison["model_a"], comparison["model_b"]) != (this_model, "gpt2"):
+        raise ValueError(f"H2 compares {this_model} minus gpt2, not {comparison['model_a']} minus "
+                         f"{comparison['model_b']}")
     return {"hypothesis": "H2", "margin": H2_MARGIN, "low": comparison["low"],
             "supported": comparison["low"] > H2_MARGIN}
 
 
-def decide_h3(arc_easy: dict[str, Any], mmlu: dict[str, Any]) -> dict[str, Any]:
-    """H3 from the comparisons of FineWeb-Edu minus FineWeb on its two primary metrics.
+def decide_h3(arc_easy: dict[str, Any], mmlu: dict[str, Any], *, edu_model: str, fineweb_model: str
+              ) -> dict[str, Any]:
+    """H3's two tests, from the comparisons of FineWeb-Edu minus FineWeb on its two primary metrics.
 
     Each two sided test rejects at level 0.05 under Holm's correction over
-    the two, and a metric supports H3 only when its test rejects and the
-    difference favors FineWeb-Edu.
+    the two, and a metric favors FineWeb-Edu only when its test rejects and
+    the difference is above zero. The protocol states the result per metric,
+    so no single verdict over the two is returned.
     """
+    for comp in (arc_easy, mmlu):
+        if comp["shots"] != 0 or (comp["model_a"], comp["model_b"]) != (edu_model, fineweb_model):
+            raise ValueError(f"H3 compares {edu_model} minus {fineweb_model} at 0 shot, not "
+                             f"{comp['model_a']} minus {comp['model_b']} at {comp['shots']} shots")
     if (arc_easy["task"], arc_easy["metric"]) != ("arc_easy", "acc_norm"):
         raise ValueError("the first comparison of H3 is arc_easy acc_norm")
     if (mmlu["task"], mmlu["metric"]) != ("mmlu_continuation", "acc"):
