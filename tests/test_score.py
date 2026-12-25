@@ -328,6 +328,24 @@ def test_a_cloze_task_recomputes_its_perplexity_and_accuracy(score, made):
     assert "west" not in text
 
 
+@pytest.mark.parametrize("task, metrics", [("made_choice", ("acc", "acc_norm")), ("made_wino", ("acc",)),
+                                           ("made_cloze", ("acc",))])
+def test_chapter_6_statistics_from_the_samples_equal_the_harnesss_own(score, made, task, metrics):
+    # slm.evalstats recomputes every score from the samples file. The
+    # harness's own mean and its standard error of the mean, the sample
+    # standard deviation over the square root of n, are an independent check.
+    from slm import evalstats
+
+    assert run_made(score, made, task) == 0
+    doc, samples = evalstats.load_scoring(made["results"] / f"eval-gpt2-{task}-0shot-final.json")
+    for metric in metrics:
+        row = evalstats.summarize(samples, task, metric)
+        assert row["score"] == pytest.approx(doc["results"][task][f"{metric},none"], abs=1e-12)
+        assert row["se"] == pytest.approx(doc["results"][task][f"{metric}_stderr,none"], rel=1e-9)
+    if task == "made_cloze":
+        assert row["perplexity"] == pytest.approx(doc["results"][task]["perplexity,none"], rel=1e-12)
+
+
 def test_a_question_count_other_than_the_protocols_is_recorded_and_fails(score, made, monkeypatch):
     made["block"]["evaluation"]["tasks"]["made_choice"]["questions"] = 5
     # Clean for the guard, then dirty when the script records the tree after the run.
