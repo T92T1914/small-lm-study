@@ -37,6 +37,15 @@ def test_every_results_file_in_the_repository_passes_the_schema():
     assert not failures, failures
 
 
+
+def test_every_committed_training_run_gives_only_publishable_stop_reasons():
+    from slm.train import publishable_reason
+
+    runs = [json.loads(p.read_text(encoding="utf-8")) for p in iter_results_files()]
+    runs = [doc for doc in runs if doc.get("kind") == "training_run"]
+    for doc in runs:
+        assert doc["segments"] and all(publishable_reason(s["reason"]) for s in doc["segments"])
+
 def test_a_fresh_record_passes_the_schema(record):
     assert validate_results({"environment": record}) == []
     assert record["attention_backend"] in ATTENTION_BACKENDS

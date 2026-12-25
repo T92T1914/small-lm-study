@@ -20,6 +20,11 @@ every 250 steps, the wall time of every step, the bfloat16 weight files
 saved for the induction study with their hashes, one environment record
 for each segment and, at the last step, the loss over the whole validation
 shard. A results file is built from that history alone.
+
+A results file is published, so each segment's record gives the kind of
+stop and nothing about what else runs on the machine. `run_results`
+refuses a history with any other reason, such as one written before
+December 25, 2026, when the record named the process that stopped it.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import hashlib
 import math
 import os
 import random
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -253,6 +259,19 @@ def validation_loss(model: GPT, path: Path, tokens: int, batch: int, device: str
     return total / count
 
 
+PROCESS_STOP = "a process named by --block-process is running"
+QUIET_STOP = "another job asked for quiet timing"
+# Every reason a segment record may give, since the record is copied into the published results file.
+SEGMENT_REASONS = frozenset({"finished", "segment time is up", "the machine's user is back", PROCESS_STOP,
+                             QUIET_STOP, "the process list cannot be read"})
+_LOCK_UNREADABLE = re.compile(r"the lock file cannot be read \(\w+\)")
+
+
+def publishable_reason(reason: object) -> bool:
+    """Whether a segment's stop reason may appear in a results file: one of the fixed kinds of stop."""
+    return isinstance(reason, str) and (reason in SEGMENT_REASONS or _LOCK_UNREADABLE.fullmatch(reason) is not None)
+
+
 @dataclass
 class StopRule:
     """When a segment must end: out of time, input from the machine's user, or a blocking process."""
@@ -458,6 +477,9 @@ def run_results(checkpoint: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     del state
     if step < cfg["total_steps"] or not history["segments"]:
         raise ValueError("the run has not finished")
+    for n, segment in enumerate(history["segments"], 1):
+        if not publishable_reason(segment.get("reason")):
+            raise ValueError(f"segment {n} records a stop reason that a results file may not publish")
     if history["final_validation"] is None:
         raise ValueError("the run has no final validation loss")
     saved = sorted(w["step"] for w in history["weights"])

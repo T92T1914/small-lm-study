@@ -42,7 +42,9 @@ from slm.machine import (  # noqa: E402
 )
 from slm.model import GPTConfig  # noqa: E402
 from slm.protocol import base_version, induction_checkpoint_steps, machine_block  # noqa: E402
-from slm.train import RunRecords, StopRule, TrainConfig, Trainer, finished_step, run_results, run_segment  # noqa: E402
+from slm.train import (  # noqa: E402
+    PROCESS_STOP, QUIET_STOP, RunRecords, StopRule, TrainConfig, Trainer, finished_step, run_results, run_segment,
+)
 
 PADDED_VOCAB = 50_304  # the protocol pads 50,257 for speed, and no token id reaches the padding
 SIZES = {
@@ -75,11 +77,7 @@ def blocking_process(names: list[str]) -> str | None:
     return f"{', '.join(found)} is running" if found else None
 
 
-PROCESS_STOP = "a process named by --block-process is running"
-QUIET_STOP = "another job asked for quiet timing"
-
-
-def segment_blocker(args, log: Callable[[str], None] = lambda line: None) -> str | None:
+def segment_blocker(args, log: Callable[[str], None]) -> str | None:
     """Why a running segment must save and stop: a named process, or another job's quiet timing.
 
     The reason becomes the segment's record in the checkpoint and so in the
@@ -90,9 +88,9 @@ def segment_blocker(args, log: Callable[[str], None] = lambda line: None) -> str
     found, kind = blocking_process(args.block_process), PROCESS_STOP
     if found is None and args.lock_file:
         found, kind = quiet_timing_blocker(args.lock_file, args.job_name), QUIET_STOP
-    if found is None or "cannot be read" in found:
+    if found is None or found.startswith(("the process list cannot be read", "the lock file cannot be read (")):
         return found  # an unreadable process list or lock file names nothing on the machine
-    log(f"stopping: {found}")
+    log(f"stop check: {found}")
     return kind
 
 
