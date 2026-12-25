@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -217,27 +218,71 @@ def test_a_quiet_timing_line_stops_a_running_segment_and_the_next_start_waits(sh
     mod = load_script()
     lock = tmp_path / "heavy.lock"
     args = argparse.Namespace(block_process=[], lock_file=lock, job_name="small-lm-study")
-    assert mod.segment_blocker(args) is None
+    assert mod.segment_blocker(args, print) is None
     lock.write_text(f"busy small-lm-study {datetime.now():%Y-%m-%d %H:%M} CST training segment S1 to step 1158\n"
                     f"busy timer {datetime.now():%Y-%m-%d %H:%M} CST quiet timing of the kernels\n", encoding="utf-8")
     clock = iter(range(0, 1000, 20))
-    stop = StopRule(max_seconds=1e9, blocked=lambda: mod.segment_blocker(args), blocked_every=30,
+    stop = StopRule(max_seconds=1e9, blocked=lambda: mod.segment_blocker(args, print), blocked_every=30,
                     clock=lambda: next(clock))
     t = Trainer(tiny_cfg(), shards, device="cpu")
     why = run_segment(t, tmp_path / "c.pt", stop, log=lambda s: None)
-    assert why.startswith("timer asked for quiet timing at ")
+    assert why == "another job asked for quiet timing"
     assert t.step == 2 and (tmp_path / "c.pt").exists()  # the first check comes 40 seconds in on the fake clock
     # A game still wins, and without a lock file only the game counts.
     mod.running_processes = lambda: {"game.exe"}
     assert mod.segment_blocker(argparse.Namespace(block_process=["Game.exe"], lock_file=lock,
-                                                  job_name="small-lm-study")) == "game.exe is running"
-    assert mod.segment_blocker(argparse.Namespace(block_process=[], lock_file=None, job_name="x")) is None
+                                                  job_name="small-lm-study"), print) == mod.PROCESS_STOP
+    assert mod.segment_blocker(argparse.Namespace(block_process=[], lock_file=None, job_name="x"), print) is None
     # Once the segment has freed its own line, the next start of the task waits while the quiet timing line holds,
     # through lock_blocker, which held any busy line before this change too.
     lock.write_text(lock.read_text(encoding="utf-8")
                     + f"free small-lm-study {datetime.now():%Y-%m-%d %H:%M} CST training segment done\n", encoding="utf-8")
     assert run_script(mod, tmp_path, big_shard, "--lock-file", str(lock), "--idle-minutes", "0") == mod.NOT_STARTED
     assert "timer holds the lock" in capsys.readouterr().out
+
+
+def test_a_stopped_segment_records_the_kind_of_stop_and_only_the_log_names_what_stopped_it(shards, tmp_path,
+                                                                                          monkeypatch):
+    import argparse
+
+    mod = load_script()
+    lines: list[str] = []
+    lock = tmp_path / "heavy.lock"
+    args = argparse.Namespace(block_process=["Game.exe"], lock_file=lock, job_name="small-lm-study")
+
+    def segment(checkpoint):
+        clock = iter(range(0, 1000, 20))
+        stop = StopRule(max_seconds=1e9, blocked=lambda: mod.segment_blocker(args, lines.append), blocked_every=30,
+                        clock=lambda: next(clock))
+        t = Trainer(tiny_cfg(), shards, device="cpu")
+        why = run_segment(t, tmp_path / checkpoint, stop, log=lines.append)
+        return why, json.dumps(t.history["segments"])
+
+    # The results file is built from the segment records, so a game's name must not reach them.
+    monkeypatch.setattr(mod, "running_processes", lambda: {"game.exe", "python.exe"})
+    why, record = segment("a.pt")
+    assert "game" not in record.lower()
+    assert why == "a process named by --block-process is running"
+    assert "stop check: game.exe is running" in lines
+    # Nor the name of another job on the lock.
+    monkeypatch.setattr(mod, "running_processes", lambda: {"python.exe"})
+    lock.write_text(f"busy timer {datetime.now():%Y-%m-%d %H:%M} CST quiet timing of the kernels\n", encoding="utf-8")
+    why, record = segment("b.pt")
+    assert "timer" not in record
+    assert why == "another job asked for quiet timing"
+    assert any(line.startswith("stop check: timer asked for quiet timing at ") for line in lines)
+    # A list or a lock that cannot be read names nothing and is recorded as it is.
+    monkeypatch.setattr(mod, "running_processes", lambda: None)
+    assert mod.segment_blocker(args, print) == "the process list cannot be read"
+    monkeypatch.setattr(mod, "running_processes", lambda: set())
+    lock.unlink()
+    lock.mkdir()
+    found = mod.segment_blocker(args, print)
+    assert found.startswith("the lock file cannot be read (")
+    from slm.train import publishable_reason
+
+    assert publishable_reason(found) and publishable_reason(mod.PROCESS_STOP) and publishable_reason(mod.QUIET_STOP)
+    assert not publishable_reason("game.exe is running") and not publishable_reason("the lock file cannot be read (a b)")
 
 
 def load_script():
@@ -570,7 +615,7 @@ class StopAt:
         self.trainer, self.step = trainer, step
 
     def reason(self):
-        return "planned stop" if self.trainer.step == self.step else None
+        return "segment time is up" if self.trainer.step == self.step else None
 
 
 def test_a_run_records_validation_weights_and_segments_and_writes_its_results(long_shards, tmp_path, monkeypatch):
@@ -589,7 +634,7 @@ def test_a_run_records_validation_weights_and_segments_and_writes_its_results(lo
 
     first = Trainer(tiny_cfg(steps), shards, device="cpu")
     assert run_segment(first, ckpt, StopAt(first, 60), log=lambda s: None, records=records,
-                       environment=environment_record()) == "planned stop"
+                       environment=environment_record()) == "segment time is up"
     assert first.history["final_validation"] is None
     second = Trainer(tiny_cfg(steps), shards, device="cpu")
     assert run_segment(second, ckpt, StopAt(second, -1), log=lambda s: None, records=records,
@@ -606,7 +651,7 @@ def test_a_run_records_validation_weights_and_segments_and_writes_its_results(lo
     assert h["final_validation"]["tokens"] == 1_999  # every token of the shard but the first is a target
     assert len(h["step_seconds"]) == steps
     assert [(s["start_step"], s["end_step"], s["reason"]) for s in h["segments"]] == [
-        (0, 60, "planned stop"), (60, 130, "finished")]
+        (0, 60, "segment time is up"), (60, 130, "finished")]
 
     # Weights at the protocol's schedule up to step 130, and at step 130, each matching its recorded hash.
     assert [w["step"] for w in sorted(h["weights"], key=lambda w: w["step"])] == [0, 50, 100, 130]
@@ -688,3 +733,28 @@ def test_results_need_the_final_validation(long_shards, tmp_path):
     torch.save(state, tmp_path / "old.pt")
     with pytest.raises(ValueError, match="promised to record"):
         run_results(tmp_path / "old.pt")
+
+
+def test_a_results_file_is_refused_when_a_segment_names_what_stopped_it(long_shards, tmp_path, monkeypatch, capsys):
+    from slm.envrecord import environment_record
+    from slm.train import RunRecords, run_results
+
+    shards, val = long_shards
+    mod = load_script()
+    monkeypatch.setattr(mod, "RESULTS_DIR", tmp_path / "results")
+    records = RunRecords(val_shard=val, val_every=50, val_tokens=32 * 8)
+    ckpt = tmp_path / "run.pt"
+    first = Trainer(tiny_cfg(8), shards, device="cpu")
+    named = StopRule(max_seconds=1e9, blocked=lambda: "game.exe is running", blocked_every=0)
+    assert run_segment(first, ckpt, named, log=lambda s: None, records=records,
+                       environment=environment_record()) == "game.exe is running"
+    second = Trainer(tiny_cfg(8), shards, device="cpu")
+    assert run_segment(second, ckpt, StopAt(second, -1), log=lambda s: None, records=records,
+                       environment=environment_record()) == "finished"
+    # A checkpoint written before the record gave only the kind of stop finishes, and writes no results file.
+    with pytest.raises(ValueError, match="segment 1 records a stop reason that a results file may not publish"):
+        run_results(ckpt)
+    mod.write_run_results(ckpt, "tiny", print)
+    assert not (tmp_path / "results" / "tiny.json").exists()
+    out = capsys.readouterr().out
+    assert "no results file: segment 1 records a stop reason" in out and "game" not in out
