@@ -9,11 +9,11 @@ own busy or free line is waiting first, and the run defers to it. An older
 waiting line holds nobody until that job writes a new one. Lines are only
 ever appended.
 
-A job that the lock alone keeps from starting appends a waiting line of its
-own and renews it at each try, so other jobs can see it wants the next turn.
-When something other than the lock keeps it back, such as the user's input
-or a game, it appends no waiting line, and if its own waiting line still
-holds it appends a free line that gives the place back.
+A job that another job's busy line alone keeps from starting appends a
+waiting line of its own and renews it at each try, so other jobs can see it
+wants the next turn. When the user's input or a game keeps it back, it
+appends no waiting line, and if its own waiting line still holds it appends
+a free line that gives the place back.
 
 Another job's busy line whose note says `quiet timing` asks for a quiet
 machine for a short turn. It holds the lock until that job frees it or for
@@ -173,17 +173,17 @@ def holds_waiting_line(lock: Path, me: str, now: datetime | None = None) -> bool
     return latest is not None and latest.state == "waiting" and now - latest.when < timedelta(minutes=WAITING_MINUTES)
 
 
-def keep_place(lock: Path, me: str, held_by_lock: bool, note: str, now: datetime | None = None) -> str | None:
+def keep_place(lock: Path, me: str, wants_turn: bool, note: str, now: datetime | None = None) -> str | None:
     """Mark this job's place on the lock after a start that did not begin, and return the state appended, or None.
 
-    `held_by_lock` says the lock was the only thing that kept the start back.
-    Then the job appends a waiting line, a new one at each try, which renews
-    its place. Otherwise it appends no waiting line, and if its own waiting
-    line still holds it appends a free line, since a job that cannot take its
-    turn should not keep others waiting for it. `note` describes the turn the
-    job waits for, or why it gives its place back.
+    `wants_turn` says another job's busy line was the only thing that kept
+    the start back. Then the job appends a waiting line, a new one at each
+    try, which renews its place. Otherwise it appends no waiting line, and if
+    its own waiting line still holds it appends a free line, since a job that
+    cannot take its turn should not keep others waiting for it. `note`
+    describes the turn the job waits for, or why it gives its place back.
     """
-    if held_by_lock:
+    if wants_turn:
         append_lock(lock, "waiting", me, note, now)
         return "waiting"
     if holds_waiting_line(lock, me, now):

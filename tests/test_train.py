@@ -270,7 +270,7 @@ def test_the_script_does_not_start_while_another_job_holds_the_lock(tmp_path, bi
     assert run_script(mod, tmp_path, big_shard, "--lock-file", str(lock), "--idle-minutes", "0") == mod.NOT_STARTED
     assert "other holds the lock" in capsys.readouterr().out
     assert not (tmp_path / "c.pt").exists()
-    # The one line it appends is its own waiting line, since only the lock holds it back.
+    # The one line it appends is its own waiting line, since only another job's busy line holds it back.
     assert [(line.state, line.job) for line in parse_lock(lock.read_text(encoding="utf-8"))] == [
         ("busy", "other"), ("waiting", "small-lm-study")]
 
@@ -281,10 +281,10 @@ def test_keep_place_waits_only_when_the_lock_alone_holds_a_job_back(tmp_path):
     lock = tmp_path / "heavy.lock"
     lock.write_text("busy other 2026-12-25 10:00 CST card checks\n", encoding="utf-8")
     lines = lambda: [(line.state, line.job, f"{line.when:%H:%M}") for line in parse_lock(lock.read_text(encoding="utf-8"))]
-    # Held back by something besides the lock, with no waiting line of its own: nothing is appended.
+    # A job with no waiting line of its own appends nothing when it does not want the turn.
     assert keep_place(lock, "me", False, "gives its place back", now=datetime(2026, 12, 25, 10, 5)) is None
     assert lines() == [("busy", "other", "10:00")]
-    # Held back by the lock alone: one waiting line, and the next try renews it with a line of its own.
+    # A job that wants the turn appends one waiting line, and the next try renews it with a new line.
     assert keep_place(lock, "me", True, "training", now=datetime(2026, 12, 25, 10, 10)) == "waiting"
     assert keep_place(lock, "me", True, "training", now=datetime(2026, 12, 25, 10, 25)) == "waiting"
     assert lines()[1:] == [("waiting", "me", "10:10"), ("waiting", "me", "10:25")]
@@ -294,7 +294,7 @@ def test_keep_place_waits_only_when_the_lock_alone_holds_a_job_back(tmp_path):
     assert holds_waiting_line(lock, "me", now=datetime(2026, 12, 25, 11, 9))
     assert not holds_waiting_line(lock, "me", now=datetime(2026, 12, 25, 11, 10))
     assert not holds_waiting_line(lock, "other", now=datetime(2026, 12, 25, 10, 30))  # a busy line is not a place in line
-    # Then held back by something else: one free line gives the place back, and later tries append nothing.
+    # When it no longer wants the turn, one free line gives the place back and later tries append nothing.
     assert keep_place(lock, "me", False, "gives its place back", now=datetime(2026, 12, 25, 10, 40)) == "free"
     assert keep_place(lock, "me", False, "gives its place back", now=datetime(2026, 12, 25, 10, 55)) is None
     assert lines()[4:] == [("free", "me", "10:40")]
@@ -320,13 +320,27 @@ def test_a_start_held_back_by_the_lock_alone_writes_a_waiting_line_and_renews_it
     assert lines[-1].note.endswith("training segment S1 to step 1, up to 110 minutes")
     append_lock(lock, "free", "other", "card checks done")
     assert "small-lm-study has been waiting since" in lock_blocker(lock, "reader", defer_to=["small-lm-study"])
-    # A waiting line of a job it defers to holds it back through the lock as well, and it keeps its place behind it.
-    lock.write_text(f"waiting first {datetime.now():%Y-%m-%d %H:%M} CST tests\n", encoding="utf-8")
+    # A waiting line of a job it defers to holds it back as well, and then it appends nothing and keeps its place.
+    queued = lock.read_text(encoding="utf-8") + f"waiting first {datetime.now():%Y-%m-%d %H:%M} CST tests\n"
+    lock.write_text(queued, encoding="utf-8")
     assert run_script(mod, tmp_path, big_shard, "--lock-file", str(lock), "--idle-minutes", "0",
                       "--defer-to", "first") == mod.NOT_STARTED
-    assert "first has been waiting since" in capsys.readouterr().out
-    assert [line.state for line in parse_lock(lock.read_text(encoding="utf-8"))] == ["waiting", "waiting"]
+    assert "first has been waiting since" in (out := capsys.readouterr().out) and "wrote" not in out
+    assert lock.read_text(encoding="utf-8") == queued
     assert not (tmp_path / "c.pt").exists()
+
+
+def test_a_lock_file_that_cannot_be_written_still_ends_a_refused_start_with_4(tmp_path, big_shard, monkeypatch, capsys):
+    mod = load_script()
+    lock = tmp_path / "heavy.lock"
+    lock.write_text(f"busy other {datetime.now():%Y-%m-%d %H:%M} CST card checks\n", encoding="utf-8")
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("the file is open elsewhere")
+
+    monkeypatch.setattr(mod, "keep_place", refuse)
+    assert run_script(mod, tmp_path, big_shard, "--lock-file", str(lock), "--idle-minutes", "0") == mod.NOT_STARTED
+    assert "the lock file could not be written (PermissionError)" in capsys.readouterr().out
 
 
 def test_a_start_held_back_by_input_or_a_game_writes_no_waiting_line(tmp_path, big_shard, monkeypatch, capsys):
@@ -339,7 +353,7 @@ def test_a_start_held_back_by_input_or_a_game_writes_no_waiting_line(tmp_path, b
     monkeypatch.setattr(mod, "running_processes", lambda: set())
     with_input = ("--lock-file", str(lock), "--idle-minutes", "20")
     with_game = ("--lock-file", str(lock), "--idle-minutes", "0", "--block-process", "Game.exe")
-    # The lock and the user's input both hold it back: the log names both and the lock file is left alone.
+    # When the lock and the user's input both hold it back, the log names both and the lock file is left alone.
     assert run_script(mod, tmp_path, big_shard, *with_input) == mod.NOT_STARTED
     assert "other holds the lock since" in (out := capsys.readouterr().out) and "user was active 0.5 minutes ago" in out
     assert "wrote" not in out and lock.read_text(encoding="utf-8") == busy
@@ -351,10 +365,15 @@ def test_a_start_held_back_by_input_or_a_game_writes_no_waiting_line(tmp_path, b
     assert mod.main(["--size", "S1", "--steps", "2", "--shards", str(big_shard), "--checkpoint", str(tmp_path / "c.pt"),
                      "--lock-file", str(lock), "--idle-minutes", "0"]) == mod.NOT_STARTED
     assert "the run needs 64" in capsys.readouterr().out and lock.read_text(encoding="utf-8") == busy
-    # With the game closed the lock alone holds it back, so it waits. When the game starts again it gives its place
-    # back with one free line, and the next try, with the lock free and the user at the machine, appends nothing.
+    # With the game closed the busy line alone holds it back, so it waits. A setup refusal leaves that place alone.
+    # When the game starts again it gives its place back with one free line, and the next try, with the lock free
+    # and the user at the machine, appends nothing.
     monkeypatch.setattr(mod, "running_processes", lambda: set())
     assert run_script(mod, tmp_path, big_shard, *with_game) == mod.NOT_STARTED
+    waiting = lock.read_text(encoding="utf-8")
+    assert mod.main(["--size", "S1", "--steps", "2", "--shards", str(big_shard), "--checkpoint", str(tmp_path / "c.pt"),
+                     "--lock-file", str(lock), "--idle-minutes", "0"]) == mod.NOT_STARTED
+    assert lock.read_text(encoding="utf-8") == waiting
     monkeypatch.setattr(mod, "running_processes", lambda: {"game.exe"})
     assert run_script(mod, tmp_path, big_shard, *with_game) == mod.NOT_STARTED
     assert "wrote a free line to the lock file" in capsys.readouterr().out

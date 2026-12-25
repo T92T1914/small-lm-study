@@ -15,11 +15,13 @@ nothing else and touches no lock. The exit code is 0 when the run finished,
 3 when the segment stopped early and should be started again later, 4 when
 it did not start, and 1 when an error ended it, with the error printed.
 
-A start that only the lock holds back appends a waiting line to the lock
-file, a new one at each try, so other jobs can see the run wants the next
-turn. A start held back by anything else as well, such as the user's input
-or a named process, appends no waiting line, and if the run's own waiting
-line still holds, it appends a free line that gives the place back.
+A start that another job's busy line alone holds back appends a waiting
+line to the lock file, a new one at each try, so other jobs can see the run
+wants the next turn. A start held back by the user's input, the console
+session or a named process, with the lock or without it, appends no waiting
+line, and if the run's own waiting line still holds, it appends a free line
+that gives the place back. A start held back only by a waiting line of a job
+it defers to, or by its own setup, leaves the lock file as it is.
 
 With `--val-shard` the run logs the validation loss over the shard's first
 10,485,760 tokens every 250 steps, from step 0, and at its last step the loss
@@ -39,6 +41,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from slm.envrecord import RESULTS_DIR, environment_record, platform_kind, write_results  # noqa: E402
@@ -98,18 +101,53 @@ def installed_triton() -> str | None:
         return None
 
 
-def preflight(args, cfg: TrainConfig, shards: list[Path]) -> tuple[str | None, str | None]:
-    """What keeps the segment from starting, as the lock's reason and any other reason, each None when there is none.
+class StartCheck(NamedTuple):
+    """What keeps a segment from starting. A field is None, or False, when its check passed."""
+
+    setup: str | None = None  # the run cannot start on this machine, with these shards or these flags
+    lock: str | None = None  # another job holds the lock, or a job the run defers to waits first
+    busy: bool = False  # the lock refuses because of another job's busy line
+    user: str | None = None  # the user's input, the console session or a named process
+
+    def reason(self) -> str | None:
+        return ", and ".join(why for why in (self.setup, self.lock, self.user) if why) or None
+
+
+def preflight(args, cfg: TrainConfig, shards: list[Path]) -> StartCheck:
+    """What keeps the segment from starting.
 
     A run that cannot start on this machine or these shards is refused before
     the lock is read. Otherwise the lock and the machine's user are both
-    checked, so the caller can tell a start that only the lock holds back.
+    checked, so the caller can tell a start that only a busy line holds back.
     """
     why = setup_blocker(args, cfg, shards)
     if why:
-        return None, why
-    held = lock_blocker(args.lock_file, args.job_name, args.defer_to) if args.lock_file else None
-    return held, user_blocker(args)
+        return StartCheck(setup=why)
+    held, busy = None, False
+    if args.lock_file:
+        held = lock_blocker(args.lock_file, args.job_name, args.defer_to)
+        # Without the jobs it defers to, only another job's busy line can refuse.
+        busy = held is not None and lock_blocker(args.lock_file, args.job_name) is not None
+    return StartCheck(lock=held, busy=busy, user=user_blocker(args))
+
+
+def mark_place(args, check: StartCheck, log) -> None:
+    """Keep or give back the run's place for the lock after a start that did not begin, as the docstring above says."""
+    if check.setup:
+        return
+    if check.user:
+        wants, note = False, f"gives its place back, {check.user}"
+    elif check.busy:
+        wants, note = True, f"training segment {args.size} to step {args.steps}, up to {args.max_minutes:g} minutes"
+    else:
+        return  # a job the run defers to waits first, and the run's own place stays as it is
+    try:
+        state = keep_place(args.lock_file, args.job_name, wants, note)
+    except OSError as exc:
+        log(f"the lock file could not be written ({exc.__class__.__name__})")
+        return
+    if state:
+        log(f"wrote a {state} line to the lock file")
 
 
 def setup_blocker(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
@@ -215,16 +253,11 @@ def main(argv: list[str] | None = None) -> int:
         log(f"already finished at step {done}, nothing to do")
         write_run_results(args.checkpoint, results_name, log)
         return FINISHED
-    held, other = preflight(args, cfg, shards)
-    if held or other:
-        log(f"not started: {', and '.join(why for why in (held, other) if why)}")
+    check = preflight(args, cfg, shards)
+    if check.reason():
+        log(f"not started: {check.reason()}")
         if args.lock_file:
-            # Only a start that the lock alone holds back keeps a place in the line for the lock.
-            note = (f"training segment {args.size} to step {args.steps}, up to {args.max_minutes:g} minutes"
-                    if not other else f"gives its place back, {other}")
-            state = keep_place(args.lock_file, args.job_name, held_by_lock=not other, note=note)
-            if state:
-                log(f"wrote a {state} line to the lock file")
+            mark_place(args, check, log)
         return NOT_STARTED
     # The stop rule starts its clock and its input watch before anything slow happens.
     stop = StopRule(max_seconds=args.max_minutes * 60, idle=idle_seconds if args.idle_minutes > 0 else None,
