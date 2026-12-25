@@ -110,4 +110,4 @@ Training and evaluation will run on one NVIDIA GeForce RTX 4090 with 24 GB of me
 
 ## License
 
-No license has been chosen yet, so default copyright applies. Whether trained weights will be published has not been decided, and until it is, no weights are kept in this repository. Once the training code exists, this README will give the commands that rebuild them.
+The code is released under the MIT License, in [LICENSE](LICENSE). Whether trained weights will be published has not been decided, and until it is, no weights are kept in this repository. Once the training code exists, this README will give the commands that rebuild them.
