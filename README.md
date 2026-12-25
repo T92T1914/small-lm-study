@@ -61,6 +61,18 @@ python scripts/hash_eval_sets.py
 
 Each command checks every file against the SHA-256 the Hugging Face Hub records and writes the hashes under `data/hashes/`, so `git diff` shows any change from the committed copies.
 
+## Measurements
+
+Each committed result has one command. Every one is a heavy job on the card or the processor, and each stops before any work if its dated results file already exists, so a committed result is never overwritten.
+
+```
+python scripts/gemm_bench.py
+python scripts/measure_throughput.py --data data/shards/fineweb
+python scripts/scan_contamination.py --data-dir data/shards
+```
+
+The first times the matrix multiply ceiling into `results/gemm-<date>.json`. The second trains each sweep size briefly and writes `results/throughput-<date>.json`, using the newest GEMM results file for utilization. The third scans every training shard against every evaluation set and writes `results/contamination-<date>.json`, resuming from its part files when it is run again after stopping at its time budget. The paths assume the default data folder of the Data section. On a shared machine, `--lock-file` names a lock file that each script checks before it starts and marks while it runs.
+
 ## Figures
 
 Every figure is drawn by code from a committed results file and never edited by hand. The type is Inter, which the first command downloads from its official release and checks against pinned hashes.
