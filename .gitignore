@@ -4,3 +4,4 @@ __pycache__/
 data/shards/
 data/fonts/
 runs/
+_site/
