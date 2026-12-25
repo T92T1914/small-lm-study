@@ -275,7 +275,7 @@ def test_the_script_does_not_start_while_another_job_holds_the_lock(tmp_path, bi
         ("busy", "other"), ("waiting", "small-lm-study")]
 
 
-def test_keep_place_waits_only_when_the_lock_alone_holds_a_job_back(tmp_path):
+def test_keep_place_waits_only_when_the_job_wants_the_turn(tmp_path):
     from slm.machine import holds_waiting_line, keep_place
 
     lock = tmp_path / "heavy.lock"
@@ -306,7 +306,7 @@ def test_keep_place_waits_only_when_the_lock_alone_holds_a_job_back(tmp_path):
     assert not holds_waiting_line(tmp_path / "missing.lock", "me")
 
 
-def test_a_start_held_back_by_the_lock_alone_writes_a_waiting_line_and_renews_it(tmp_path, big_shard, capsys):
+def test_a_start_held_back_by_a_busy_line_alone_writes_a_waiting_line_and_renews_it(tmp_path, big_shard, capsys):
     mod = load_script()
     lock = tmp_path / "heavy.lock"
     lock.write_text(f"busy other {datetime.now():%Y-%m-%d %H:%M} CST card checks\n", encoding="utf-8")

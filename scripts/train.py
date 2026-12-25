@@ -17,9 +17,10 @@ it did not start, and 1 when an error ended it, with the error printed.
 
 A start that another job's busy line alone holds back appends a waiting
 line to the lock file, a new one at each try, so other jobs can see the run
-wants the next turn. A start held back by the user's input, the console
-session or a named process, with the lock or without it, appends no waiting
-line, and if the run's own waiting line still holds, it appends a free line
+wants the next turn. A start held back by a check on the machine's user
+(recent input, the console session, a named process, or an input time or a
+process list that cannot be read), with the lock or without it, appends no
+waiting line, and if the run's own waiting line still holds, it appends a free line
 that gives the place back. A start held back only by a waiting line of a job
 it defers to, or by its own setup, leaves the lock file as it is.
 
@@ -132,7 +133,7 @@ def preflight(args, cfg: TrainConfig, shards: list[Path]) -> StartCheck:
 
 
 def mark_place(args, check: StartCheck, log) -> None:
-    """Keep or give back the run's place for the lock after a start that did not begin, as the docstring above says."""
+    """Keep or give back the run's place for the lock after a start that did not begin, as the module docstring says."""
     if check.setup:
         return
     if check.user:
