@@ -8,7 +8,7 @@
       "src/slm/figures.py",
       "scripts/draw_figures.py"
     ],
-    "sha256": "8367e268834b5f7809e8f8ce64b09d8526963c5a498d25a589750c7b40b2bb37",
+    "sha256": "9ffdc92b9306ba8556d4ef506281cbe59cdd1b0740f7d75ce4f806c76317493c",
     "matplotlib": "3.11.2",
     "pillow": "13.0.0"
   },

@@ -43,6 +43,13 @@ The 13 gram scan of chapter 7 ran on December 23, 2026 at `bc0982c` on native Wi
 | WinoGrande | 1,267 | 0 | 0 (0.00%) | 0 (0.00%) |
 | GSM8K test | 1,319 | 0 | 0 (0.00%) | 0 (0.00%) |
 
+The figure shows the same counts and shares, with the 5% line. `scripts/draw_figures.py` draws it from `results/contamination-2026-12-23.json`.
+
+<picture>
+  <source media="(max-width: 700px)" srcset="../../figures/contamination-narrow.png">
+  <img src="../../figures/contamination-wide.png" alt="Bar chart of the share of each evaluation set's test items with a word 13 gram in the FineWeb and FineWeb-Edu training shards. Only SciQ in FineWeb-Edu, at 9.00%, passes the 5% flag.">
+</picture>
+
 SciQ is flagged for the FineWeb-Edu arm: 90 of its 1,000 test items share a 13 gram with the FineWeb-Edu shards, above the 5% line of chapter 7. The item text includes the support passage the model reads with each question, and 77 of the 90 match only in that passage. Its score on the 910 clean items will be reported beside the score on all 1,000 for every model trained on FineWeb-Edu. No other set passes 5% in either corpus. The next highest shares are SciQ at 4.30% in FineWeb and MMLU at 2.52% in FineWeb-Edu. The GSM8K training set shares a 13 gram with 6 of the 1,319 test questions (0.45%) and with no item of any other set.
 
 An item shorter than 13 words cannot overlap, so the scan cannot flag the short items counted above, most of them PIQA and MMLU questions.
