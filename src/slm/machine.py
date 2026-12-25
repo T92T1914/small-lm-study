@@ -9,6 +9,12 @@ own busy or free line is waiting first, and the run defers to it. An older
 waiting line holds nobody until that job writes a new one. Lines are only
 ever appended.
 
+A job that another job's busy line alone keeps from starting appends a
+waiting line of its own and renews it at each try, so other jobs can see it
+wants the next turn. When the user's input or a game keeps it back, it
+appends no waiting line, and if its own waiting line still holds it appends
+a free line that gives the place back.
+
 Another job's busy line whose note says `quiet timing` asks for a quiet
 machine for a short turn. It holds the lock until that job frees it or for
 20 minutes after the line was written, whichever comes first, not for the
@@ -153,6 +159,37 @@ def append_lock(lock: Path, state: str, me: str, note: str, now: datetime | None
     now = now or datetime.now()
     with open(lock, "a", encoding="utf-8", newline="\n") as fh:
         fh.write(f"{state} {me} {now:%Y-%m-%d %H:%M} {zone_abbreviation()} {note}\n")
+
+
+def holds_waiting_line(lock: Path, me: str, now: datetime | None = None) -> bool:
+    """Whether this job's latest line is a waiting line that still holds, written less than 45 minutes ago."""
+    if not lock.exists():
+        return False
+    now = now or datetime.now()
+    latest = None
+    for line in parse_lock(lock.read_text(encoding="utf-8", errors="replace")):
+        if line.job == me:
+            latest = line
+    return latest is not None and latest.state == "waiting" and now - latest.when < timedelta(minutes=WAITING_MINUTES)
+
+
+def keep_place(lock: Path, me: str, wants_turn: bool, note: str, now: datetime | None = None) -> str | None:
+    """Mark this job's place on the lock after a start that did not begin, and return the state appended, or None.
+
+    `wants_turn` says another job's busy line was the only thing that kept
+    the start back. Then the job appends a waiting line, a new one at each
+    try, which renews its place. Otherwise it appends no waiting line, and if
+    its own waiting line still holds it appends a free line, since a job that
+    cannot take its turn should not keep others waiting for it. `note`
+    describes the turn the job waits for, or why it gives its place back.
+    """
+    if wants_turn:
+        append_lock(lock, "waiting", me, note, now)
+        return "waiting"
+    if holds_waiting_line(lock, me, now):
+        append_lock(lock, "free", me, note, now)
+        return "free"
+    return None
 
 
 def in_console_session() -> bool | None:
