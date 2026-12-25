@@ -15,6 +15,12 @@ nothing else and touches no lock. The exit code is 0 when the run finished,
 3 when the segment stopped early and should be started again later, 4 when
 it did not start, and 1 when an error ended it, with the error printed.
 
+A start that only the lock holds back appends a waiting line to the lock
+file, a new one at each try, so other jobs can see the run wants the next
+turn. A start held back by anything else as well, such as the user's input
+or a named process, appends no waiting line, and if the run's own waiting
+line still holds, it appends a free line that gives the place back.
+
 With `--val-shard` the run logs the validation loss over the shard's first
 10,485,760 tokens every 250 steps, from step 0, and at its last step the loss
 over the whole shard, every token but the first as a target. With
@@ -37,7 +43,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from slm.envrecord import RESULTS_DIR, environment_record, platform_kind, write_results  # noqa: E402
 from slm.machine import (  # noqa: E402
-    LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, quiet_timing_blocker, running_processes,
+    LOCK_HOURS, append_lock, idle_seconds, in_console_session, keep_place, lock_blocker, quiet_timing_blocker,
+    running_processes,
 )
 from slm.model import GPTConfig  # noqa: E402
 from slm.protocol import base_version, induction_checkpoint_steps, machine_block  # noqa: E402
@@ -91,8 +98,22 @@ def installed_triton() -> str | None:
         return None
 
 
-def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
-    """Why the segment may not start, or None."""
+def preflight(args, cfg: TrainConfig, shards: list[Path]) -> tuple[str | None, str | None]:
+    """What keeps the segment from starting, as the lock's reason and any other reason, each None when there is none.
+
+    A run that cannot start on this machine or these shards is refused before
+    the lock is read. Otherwise the lock and the machine's user are both
+    checked, so the caller can tell a start that only the lock holds back.
+    """
+    why = setup_blocker(args, cfg, shards)
+    if why:
+        return None, why
+    held = lock_blocker(args.lock_file, args.job_name, args.defer_to) if args.lock_file else None
+    return held, user_blocker(args)
+
+
+def setup_blocker(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
+    """Why this run cannot start on this machine with these shards and flags, or None."""
     if not shards:
         return "no training shards were given"
     import torch
@@ -116,10 +137,11 @@ def preflight(args, cfg: TrainConfig, shards: list[Path]) -> str | None:
     need = cfg.total_steps * cfg.accumulation
     if have < need:
         return f"the shards hold {have} micro batches and the run needs {need}"
-    if args.lock_file:
-        blocker = lock_blocker(args.lock_file, args.job_name, args.defer_to)
-        if blocker:
-            return blocker
+    return None
+
+
+def user_blocker(args) -> str | None:
+    """Why the machine's user keeps the segment back: recent input, a session whose input would mislead, or a process."""
     if args.idle_minutes > 0:
         if in_console_session() is not True:
             return "this process does not run in the console session, so the last input time would mislead"
@@ -193,9 +215,16 @@ def main(argv: list[str] | None = None) -> int:
         log(f"already finished at step {done}, nothing to do")
         write_run_results(args.checkpoint, results_name, log)
         return FINISHED
-    why_not = preflight(args, cfg, shards)
-    if why_not:
-        log(f"not started: {why_not}")
+    held, other = preflight(args, cfg, shards)
+    if held or other:
+        log(f"not started: {', and '.join(why for why in (held, other) if why)}")
+        if args.lock_file:
+            # Only a start that the lock alone holds back keeps a place in the line for the lock.
+            note = (f"training segment {args.size} to step {args.steps}, up to {args.max_minutes:g} minutes"
+                    if not other else f"gives its place back, {other}")
+            state = keep_place(args.lock_file, args.job_name, held_by_lock=not other, note=note)
+            if state:
+                log(f"wrote a {state} line to the lock file")
         return NOT_STARTED
     # The stop rule starts its clock and its input watch before anything slow happens.
     stop = StopRule(max_seconds=args.max_minutes * 60, idle=idle_seconds if args.idle_minutes > 0 else None,
