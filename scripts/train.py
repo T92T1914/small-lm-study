@@ -24,6 +24,15 @@ segment must ask for the same records as the run's first one. Each segment takes
 run finishes, the script writes `results/<name>.json` from the checkpoint's
 history. A later start that finds the run finished and the results file
 missing writes it from the checkpoint without touching the card.
+
+With `--rebuild-results` and the run's own arguments, the script writes the
+results file of a finished run whose segments named what stopped them, as a
+segment stopped by a process or by another job's quiet timing did before
+December 25, 2026. Each such reason becomes its kind of stop, and the file
+records the commit that rebuilt it and which segments changed. It checks
+nothing on the machine, touches no lock and needs a checkout whose tracked
+files match that commit. It exits with 0 when the file is written and 1 when
+it is refused.
 """
 
 from __future__ import annotations
@@ -36,7 +45,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from slm.envrecord import RESULTS_DIR, environment_record, platform_kind, write_results  # noqa: E402
+from slm.envrecord import RESULTS_DIR, environment_record, git_revision, platform_kind, write_results  # noqa: E402
 from slm.machine import (  # noqa: E402
     LOCK_HOURS, append_lock, idle_seconds, in_console_session, lock_blocker, quiet_timing_blocker, running_processes,
 )
@@ -148,16 +157,30 @@ def weight_steps(total_steps: int) -> frozenset[int]:
     return frozenset(s for s in induction_checkpoint_steps() if s <= total_steps) | {total_steps}
 
 
-def write_run_results(checkpoint: Path, name: str, log) -> None:
+def write_run_results(checkpoint: Path, name: str, log, *, rebuild: bool = False) -> bool:
+    """Write results/<name>.json from a finished checkpoint, and say whether a file was written.
+
+    With `rebuild` the stop reasons that name something on the machine are
+    reduced to their kind and the file records the commit doing it, which
+    must have no change to tracked files.
+    """
     if (RESULTS_DIR / f"{name}.json").exists():
-        return
+        if rebuild:
+            log(f"no results file: {RESULTS_DIR / f'{name}.json'} already exists")
+        return False
     try:
-        payload, environment = run_results(checkpoint)
+        rebuilt_by = None
+        if rebuild:
+            rebuilt_by, dirty = git_revision()
+            if dirty:
+                raise ValueError("tracked files differ from the commit, so it would not name the code that ran")
+        payload, environment = run_results(checkpoint, rebuilt_by=rebuilt_by)
         path = write_results(name, payload, environment=environment, results_dir=RESULTS_DIR)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:  # git_revision raises RuntimeError when git cannot be read
         log(f"no results file: {exc}")
-        return
-    log(f"results written to {path}")
+        return False
+    log(f"results {'rebuilt' if rebuild else 'written'} to {path}")
+    return True
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -179,6 +202,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--val-shard", type=Path, help="the validation shard, for the loss every 250 steps and at the end")
     ap.add_argument("--weights-dir", type=Path, help="where the bfloat16 weights of the induction schedule go")
     ap.add_argument("--results-name", help="name of the results file, by default train-<size>-seed<seed>-steps<steps>")
+    ap.add_argument("--rebuild-results", action="store_true",
+                    help="write the results file of a finished run whose segments named what stopped them, and train nothing")
     return ap
 
 
@@ -201,6 +226,11 @@ def main(argv: list[str] | None = None) -> int:
     except BaseException as exc:
         log(f"error: {exc!r}")
         raise
+    if args.rebuild_results:
+        if done is None:
+            log("no results file: the checkpoint does not hold the finished run these arguments describe")
+            return 1
+        return FINISHED if write_run_results(args.checkpoint, results_name, log, rebuild=True) else 1
     if done is not None:
         log(f"already finished at step {done}, nothing to do")
         write_run_results(args.checkpoint, results_name, log)

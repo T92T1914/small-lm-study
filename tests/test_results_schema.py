@@ -37,7 +37,6 @@ def test_every_results_file_in_the_repository_passes_the_schema():
     assert not failures, failures
 
 
-
 def test_every_committed_training_run_gives_only_publishable_stop_reasons():
     from slm.train import publishable_reason
 
@@ -45,6 +44,87 @@ def test_every_committed_training_run_gives_only_publishable_stop_reasons():
     runs = [doc for doc in runs if doc.get("kind") == "training_run"]
     for doc in runs:
         assert doc["segments"] and all(publishable_reason(s["reason"]) for s in doc["segments"])
+
+
+def holds_the_rebuild(commit: str) -> bool:
+    """Whether `commit` is in this checkout's history and its `slm.train` holds the rebuild rule."""
+    import subprocess
+
+    from slm.envrecord import _NO_WINDOW, REPO_ROOT
+    from slm.train import REBUILD_RULE
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, timeout=30, **_NO_WINDOW)
+
+    if git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+        return False
+    shown = git("show", f"{commit}:src/slm/train.py")
+    return shown.returncode == 0 and f'REBUILD_RULE = "{REBUILD_RULE}"' in shown.stdout.decode("utf-8")
+
+
+def rebuild_errors(doc, ancestor=holds_the_rebuild) -> list[str]:
+    """How a results file's `rebuilt` record fails: the commit, the segments it changed, or the rule."""
+    import re
+
+    from slm.train import PROCESS_STOP, QUIET_STOP, REBUILD_RULE
+
+    rebuilt = doc.get("rebuilt")
+    if rebuilt is None:
+        return []
+    if set(rebuilt) != {"commit", "segments", "rule"}:
+        return [f"rebuilt holds {sorted(rebuilt)}"]
+    errors = []
+    commit = rebuilt["commit"]
+    if not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) and ancestor(commit)):
+        errors.append("rebuilt.commit is not a commit in this repository's history that holds the rebuild")
+    segments, count = rebuilt["segments"], len(doc.get("segments") or [])
+    if (not segments or segments != sorted(set(segments))
+            or not all(isinstance(n, int) and 1 <= n <= count for n in segments)):
+        errors.append("rebuilt.segments is not a sorted list of the run's segments")
+    elif any(doc["segments"][n - 1]["reason"] not in {PROCESS_STOP, QUIET_STOP} for n in segments):
+        errors.append("a segment rebuilt.segments names gives no kind a rebuild writes")
+    if rebuilt["rule"] != REBUILD_RULE:
+        errors.append("rebuilt.rule is not the rule of slm.train")
+    return errors
+
+
+def test_every_rebuilt_results_file_names_a_commit_with_the_rebuild_and_what_it_changed():
+    failures = {}
+    for path in iter_results_files():
+        errors = rebuild_errors(json.loads(path.read_text(encoding="utf-8")))
+        if errors:
+            failures[str(path)] = errors
+    assert not failures, failures
+
+
+def test_a_bad_rebuild_record_fails():
+    from slm.train import PROCESS_STOP, REBUILD_RULE
+
+    import subprocess
+
+    head = envrecord.git_revision()[0]
+    root = subprocess.run(["git", "rev-list", "--max-parents=0", "HEAD"], cwd=envrecord.REPO_ROOT,
+                          capture_output=True, text=True, timeout=30, **envrecord._NO_WINDOW).stdout.split()[0]
+    good = {"segments": [{"reason": PROCESS_STOP}, {"reason": "finished"}],
+            "rebuilt": {"commit": head, "segments": [1], "rule": REBUILD_RULE}}
+    assert rebuild_errors(good) == [] and rebuild_errors({"segments": []}) == []
+    bad = {
+        "unknown commit": {"commit": "0" * 40},
+        "commit from before the rebuild": {"commit": root},
+        "short commit": {"commit": head[:12]},
+        "no segments": {"segments": []},
+        "segment out of range": {"segments": [3]},
+        "segment that kept its reason": {"segments": [2]},
+        "other rule": {"rule": "edited"},
+    }
+    for label, change in bad.items():
+        doc = copy.deepcopy(good)
+        doc["rebuilt"].update(change)
+        assert rebuild_errors(doc), label
+    doc = copy.deepcopy(good)
+    doc["rebuilt"]["by"] = "hand"
+    assert rebuild_errors(doc)
+
 
 def test_a_fresh_record_passes_the_schema(record):
     assert validate_results({"environment": record}) == []
