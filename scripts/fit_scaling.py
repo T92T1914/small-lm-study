@@ -16,6 +16,13 @@ on the four runs at 20 tokens per parameter, and writes
 `results/scaling-prediction-<name>.json`. It refuses to write when the kept
 start of any fit has not converged.
 
+Beside the primary fit the file holds amendment 5's exploratory coupled fit
+at each fixed k, on all six runs with the primary fit's grid and stopping
+rules and no leave one out refits. A coupled fit whose kept start has not
+converged, or that reaches no finite objective, is recorded with no
+prediction and the reason, and does not stop the file being written, since
+no hypothesis rests on it.
+
 `--grid-stride` keeps one start in every k of each grid and `--max-iter`
 lowers the cap on passes for each start. Both exist for tests. A results file says
 whether its settings are the ones the protocol fixes.
@@ -171,6 +178,21 @@ def main(argv: list[str] | None = None) -> int:
         raise Refused("the kept start of these fits did not converge, so no prediction is written: "
                       + ", ".join(unconverged))
 
+    coupled = []
+    for k in sc.COUPLED_K:
+        entry = {"k": k, "fit": None, "prediction": None, "withheld": None}
+        try:
+            fit = sc.fit_coupled(runs, k, grid=primary_grid, max_iter=args.max_iter)
+        except ArithmeticError as exc:
+            entry["withheld"] = f"no prediction: {exc}"
+        else:
+            entry["fit"] = fit.to_dict()
+            if fit.converged:
+                entry["prediction"] = sc.coupled_predict(fit.theta, k, sc.MAIN_RUN_N, sc.MAIN_RUN_D)
+            else:
+                entry["withheld"] = f"no prediction: the kept start did not converge ({fit.status})"
+        coupled.append(entry)
+
     payload = {
         "kind": "scaling_prediction",
         "protocol_chapter": 2,
@@ -180,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             "gtol": sc.GTOL, "stall_iters": sc.STALL_ITERS, "stall_rtol": sc.STALL_RTOL,
             "max_iter": args.max_iter, "memory": sc.MEMORY, "armijo_c1": sc.ARMIJO_C1,
             "max_halvings": sc.MAX_HALVINGS, "curvature_tolerance": sc.CURVATURE_TOL, "seed_z": sc.SEED_Z,
+            "coupled_k": list(sc.COUPLED_K), "coupled_starts": len(primary_grid),
             "settings_follow_protocol": args.grid_stride == 1 and args.max_iter == sc.MAX_ITER,
         },
         "sweep_runs": sweep,
@@ -194,10 +217,20 @@ def main(argv: list[str] | None = None) -> int:
             "leave_one_out_low": min(p for _, _, p in loo), "leave_one_out_high": max(p for _, _, p in loo),
             "interval_95": [low, high],
         },
+        "coupled_exploratory": {
+            "exploratory": True,
+            "form": "L = E + (A / N^alpha + B / D^beta)^k at a fixed k",
+            "protocol_amendment": 5,
+            "note": "no hypothesis, decision or README claim rests on these fits",
+            "fits": coupled,
+        },
     }
     path = write_results(f"scaling-prediction-{args.name}", payload, environment=environment,
                          results_dir=args.results_dir)
     print(f"predicted main run loss {point:.4f}, 95% interval {low:.4f} to {high:.4f}, written to {path}")
+    for entry in coupled:
+        shown = f"{entry['prediction']:.4f}" if entry["prediction"] is not None else entry["withheld"]
+        print(f"exploratory coupled fit at k = {entry['k']}: {shown}")
     return 0
 
 

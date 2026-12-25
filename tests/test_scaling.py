@@ -413,3 +413,116 @@ def test_the_script_refuses_missing_seeds_and_duplicates(script, committed_env, 
     with pytest.raises(SystemExit, match="two files give S1 at 1158 steps with seed 0"):
         script.main([*map(str, paths), str(paths[0])])
 
+
+
+# Amendment 5's exploratory coupled fit.
+
+COUPLED_TRUE = {"E": 1.69, "A": 406.4, "B": 410.7, "alpha": 0.34, "beta": 0.28, "k": 0.38}
+
+
+def coupled_loss(n, d, t=COUPLED_TRUE):
+    return t["E"] + (t["A"] / n ** t["alpha"] + t["B"] / d ** t["beta"]) ** t["k"]
+
+
+def coupled_runs():
+    return [sc.Run(f"{size}-{steps}", n, steps * sc.BATCH_TOKENS, coupled_loss(n, steps * sc.BATCH_TOKENS))
+            for size, n, steps in sc.SWEEP]
+
+
+def test_the_coupled_exponents_equal_the_protocol_block():
+    assert list(sc.COUPLED_K) == machine_block()["coupled_fit"]["k_values"]
+
+
+def test_the_coupled_gradient_matches_central_differences():
+    runs = sweep_runs(noise=0.01, seed=4)
+    theta = np.array([[6.0, 6.0, 0.5, 0.34, 0.28], [5.9, 6.1, 0.6, 0.30, 0.31]])
+    for k in sc.COUPLED_K:
+        f, g = sc.coupled_objective(theta, runs, k)
+        h = 1e-7
+        for i in range(theta.shape[1]):
+            step = np.zeros_like(theta)
+            step[:, i] = h
+            numeric = (sc.coupled_objective(theta + step, runs, k)[0]
+                       - sc.coupled_objective(theta - step, runs, k)[0]) / (2 * h)
+            assert g[:, i] == pytest.approx(numeric, rel=1e-5, abs=1e-12), (k, i)
+
+
+def test_the_coupled_form_at_k_1_is_the_primary_form():
+    runs = sweep_runs(noise=0.01, seed=4)
+    theta = np.array([[6.0, 6.0, 0.5, 0.34, 0.28], [5.9, 6.1, 0.6, 0.30, 0.31]])
+    f1, g1 = sc.coupled_objective(theta, runs, 1.0)
+    f0, g0 = sc.primary_objective(theta, runs)
+    assert f1 == pytest.approx(f0, rel=1e-12) and g1 == pytest.approx(g0, rel=1e-10)
+    assert sc.coupled_predict(theta[0], 1.0, 1e8, 1e10) == pytest.approx(sc.primary_predict(theta[0], 1e8, 1e10))
+    with pytest.raises(ValueError):
+        sc.coupled_objective_fn(runs, 0.0)
+
+
+def test_the_coupled_fit_recovers_a_planted_coupled_law_at_a_fixed_k():
+    runs = coupled_runs()
+    k = COUPLED_TRUE["k"]
+    fit = sc.fit_coupled(runs, k, grid=sc.primary_grid()[::9])
+    assert fit.converged and fit.starts == 500
+    for name in ("E", "A", "B", "alpha", "beta"):
+        assert fit.params[name] == pytest.approx(COUPLED_TRUE[name], rel=1e-5), name
+    want = coupled_loss(sc.MAIN_RUN_N, sc.MAIN_RUN_D)
+    assert sc.coupled_predict(fit.theta, k, sc.MAIN_RUN_N, sc.MAIN_RUN_D) == pytest.approx(want, abs=1e-8)
+    # The additive form fits the same six points almost as well, so they cannot tell the two forms apart.
+    primary = sc.fit_primary(runs, grid=sc.primary_grid()[::9])
+    assert sc.primary_predict(primary.theta, sc.MAIN_RUN_N, sc.MAIN_RUN_D) == pytest.approx(want, abs=1e-5)
+
+
+def test_a_coupled_fit_stopped_at_the_cap_has_not_converged():
+    fit = sc.fit_coupled(coupled_runs(), COUPLED_TRUE["k"], grid=sc.primary_grid()[::90], max_iter=1)
+    assert not fit.converged and fit.status == "iteration_cap"
+
+
+def test_the_script_writes_the_coupled_fits_beside_the_primary_as_exploratory(script, committed_env, tmp_path):
+    paths = write_runs(tmp_path, committed_env)
+    out = tmp_path / "results"
+    args = ["--results-dir", str(out), "--grid-stride", "30", "--max-iter", "1000", "--name", "t"]
+    assert script.main([*map(str, paths), *args]) == 0
+    doc = json.loads((out / "scaling-prediction-t.json").read_text(encoding="utf-8"))
+    assert validate_results(doc) == []
+    block = doc["coupled_exploratory"]
+    assert block["exploratory"] is True and block["protocol_amendment"] == 5
+    assert [entry["k"] for entry in block["fits"]] == list(sc.COUPLED_K) == doc["settings"]["coupled_k"]
+    assert doc["settings"]["coupled_starts"] == doc["settings"]["primary_starts"]
+    for entry in block["fits"]:
+        fit = entry["fit"]
+        assert fit["runs"] == doc["primary"]["runs"] and fit["starts"] == doc["settings"]["primary_starts"]
+        theta = [fit["params"][name] for name in sc.PRIMARY_NAMES]
+        if fit["converged"]:
+            assert entry["withheld"] is None
+            assert entry["prediction"] == sc.coupled_predict(theta, entry["k"], sc.MAIN_RUN_N, sc.MAIN_RUN_D)
+        else:
+            assert entry["prediction"] is None and "did not converge" in entry["withheld"]
+    # No leave one out refit is made for the coupled form, and the primary prediction is unchanged by it.
+    assert set(doc["leave_one_out"][0]["fit"]["params"]) == set(doc["primary"]["params"])
+    assert doc["prediction"]["loss"] == sc.primary_predict([doc["primary"]["params"][n] for n in sc.PRIMARY_NAMES],
+                                                           sc.MAIN_RUN_N, sc.MAIN_RUN_D)
+
+
+def test_the_script_writes_no_coupled_prediction_from_an_unconverged_or_failed_fit(script, committed_env, tmp_path,
+                                                                                   monkeypatch):
+    real = sc.fit_coupled
+
+    def capped(runs, k, **kwargs):
+        if k == sc.COUPLED_K[0]:
+            raise ArithmeticError("no start of the fit reached a finite objective")
+        return real(runs, k, grid=kwargs["grid"], max_iter=1)
+
+    monkeypatch.setattr(script.sc, "fit_coupled", capped)
+    paths = write_runs(tmp_path, committed_env)
+    out = tmp_path / "results"
+    args = ["--results-dir", str(out), "--grid-stride", "30", "--max-iter", "1000", "--name", "t"]
+    assert script.main([*map(str, paths), *args]) == 0
+    doc = json.loads((out / "scaling-prediction-t.json").read_text(encoding="utf-8"))
+    failed, *capped_fits = doc["coupled_exploratory"]["fits"]
+    assert failed["fit"] is None and failed["prediction"] is None
+    assert failed["withheld"] == "no prediction: no start of the fit reached a finite objective"
+    for entry in capped_fits:
+        assert entry["fit"]["status"] == "iteration_cap" and entry["prediction"] is None
+        assert entry["withheld"] == "no prediction: the kept start did not converge (iteration_cap)"
+    # The primary prediction is still written, since no hypothesis rests on the coupled fits.
+    assert doc["primary"]["converged"] and doc["prediction"]["loss"] > 0
