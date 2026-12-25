@@ -148,7 +148,7 @@ def write_run_results(checkpoint: Path, name: str, log) -> None:
     log(f"results written to {path}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--size", choices=sorted(SIZES), required=True)
     ap.add_argument("--steps", type=int, required=True)
@@ -167,7 +167,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--val-shard", type=Path, help="the validation shard, for the loss every 250 steps and at the end")
     ap.add_argument("--weights-dir", type=Path, help="where the bfloat16 weights of the induction schedule go")
     ap.add_argument("--results-name", help="name of the results file, by default train-<size>-seed<seed>-steps<steps>")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     results_name = args.results_name or f"train-{args.size}-seed{args.seed}-steps{args.steps}"
 
     def log(line: str) -> None:

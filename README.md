@@ -61,6 +61,26 @@ python scripts/hash_eval_sets.py
 
 Each command checks every file against the SHA-256 the Hugging Face Hub records and writes the hashes under `data/hashes/`, so `git diff` shows any change from the committed copies.
 
+## Training
+
+Every pretraining run of the study is trained by `scripts/train.py`, with one command for each run that the protocol defines. The sizes, step counts, seeds and data come from [`PROTOCOL.md`](PROTOCOL.md), and a test fails when a command below differs from the protocol's list of runs or no longer parses. The commands are in the protocol's order: the six runs of the scaling sweep, the two further seeds of the seed spread, the main run, the FineWeb-Edu arm and the two layer attention only model of the induction study.
+
+```
+python scripts/train.py --size S1 --steps 1158 --seed 0 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/sweep-S1-seed0/checkpoint.pt --results-name sweep-S1-seed0 --compile --idle-minutes 0
+python scripts/train.py --size S1 --steps 4630 --seed 0 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/sweep-S1-80tpp-seed0/checkpoint.pt --results-name sweep-S1-80tpp-seed0 --compile --idle-minutes 0
+python scripts/train.py --size S2 --steps 1964 --seed 0 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/sweep-S2-seed0/checkpoint.pt --results-name sweep-S2-seed0 --compile --idle-minutes 0
+python scripts/train.py --size S2 --steps 7855 --seed 0 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/sweep-S2-80tpp-seed0/checkpoint.pt --results-name sweep-S2-80tpp-seed0 --compile --idle-minutes 0
+python scripts/train.py --size S3 --steps 3131 --seed 0 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/sweep-S3-seed0/checkpoint.pt --results-name sweep-S3-seed0 --compile --idle-minutes 0
+python scripts/train.py --size S4 --steps 4748 --seed 0 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/sweep-S4-seed0/checkpoint.pt --results-name sweep-S4-seed0 --compile --idle-minutes 0
+python scripts/train.py --size S2 --steps 1964 --seed 1 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/seed-S2-seed1/checkpoint.pt --results-name seed-S2-seed1 --compile --idle-minutes 0
+python scripts/train.py --size S2 --steps 1964 --seed 2 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/seed-S2-seed2/checkpoint.pt --results-name seed-S2-seed2 --compile --idle-minutes 0
+python scripts/train.py --size S4 --steps 18865 --seed 0 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/main-S4-seed0/checkpoint.pt --weights-dir runs/main-S4-seed0/weights --results-name main-S4-seed0 --compile --idle-minutes 0
+python scripts/train.py --size S4 --steps 4748 --seed 0 --shards data/shards/fineweb-edu --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/edu-S4-seed0/checkpoint.pt --results-name edu-S4-seed0 --compile --idle-minutes 0
+python scripts/train.py --size A2 --steps 1908 --seed 0 --shards data/shards/fineweb --val-shard data/shards/fineweb/fineweb_val_000000.bin --checkpoint runs/attn-A2-seed0/checkpoint.pt --weights-dir runs/attn-A2-seed0/weights --results-name attn-A2-seed0 --compile --idle-minutes 0
+```
+
+Each command runs one segment of under two hours and exits. Running the same command again resumes from the checkpoint, and once the last step is done the run writes `results/<name>.json` and later starts exit at once. Every run validates on the FineWeb validation shard, the FineWeb-Edu arm included, as the protocol defines validation loss. The main run and the two layer model also save bfloat16 weights for the induction study. Checkpoints and weights go under `runs/`, which git ignores. The paths assume the default data folder of the Data section, and with `SLM_DATA_DIR` set the same prefix changes in `--shards` and `--val-shard`. Without `--idle-minutes 0` a run refuses to start unless it runs in the console session and the keyboard has been idle for the minutes the flag gives, and once started it stops at the next input. On a shared machine, `--lock-file`, `--block-process` and a positive `--idle-minutes` hold a segment back while another job or a person needs the machine, as the [segment runner](docs/segment-runner.md) describes.
+
 ## Measurements
 
 Each committed result has one command. Every one is a heavy job on the card or the processor, and each stops before any work if its dated results file already exists, so a committed result is never overwritten.
