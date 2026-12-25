@@ -774,7 +774,7 @@ def test_stop_kind_maps_the_two_old_forms_and_guesses_nothing_else():
 
 
 def legacy_checkpoint(long_shards, tmp_path, name, first_reason):
-    """A finished tiny run whose first segment recorded `first_reason`, as records did before December 25, 2026."""
+    """A finished tiny run whose first segment recorded `first_reason`, as the runner from before December 25, 2026 recorded it."""
     from slm.envrecord import environment_record
     from slm.train import RunRecords
 
@@ -841,7 +841,7 @@ def test_the_script_rebuilds_a_results_file_once_from_a_clean_checkout(long_shar
     assert mod.main(rebuild) == 1  # nothing trained yet
     assert "does not hold the finished run" in capsys.readouterr().out
 
-    # The first segment stops as a segment did before December 25, 2026, naming the process.
+    # The first segment stops as under the runner from before December 25, 2026, naming the process.
     stop_rule = mod.StopRule
     once = iter(["game.exe is running"])
     monkeypatch.setattr(mod, "StopRule", lambda **kw: stop_rule(**{**kw, "blocked": lambda: next(once, None),

@@ -36,8 +36,8 @@ missing writes it from the checkpoint without touching the card.
 
 With `--rebuild-results` and the run's own arguments, the script writes the
 results file of a finished run whose segments named what stopped them, as a
-segment stopped by a process or by another job's quiet timing did before
-December 25, 2026. Each such reason becomes its kind of stop, and the file
+segment stopped by a process or by another job's quiet timing did under the
+runner from before December 25, 2026. Each such reason becomes its kind of stop, and the file
 records the commit that rebuilt it and which segments changed. It checks
 nothing on the machine, touches no lock and needs a checkout whose tracked
 files match that commit. It exits with 0 when the file is written and 1 when

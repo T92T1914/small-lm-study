@@ -272,7 +272,7 @@ def publishable_reason(reason: object) -> bool:
     return isinstance(reason, str) and (reason in SEGMENT_REASONS or _LOCK_UNREADABLE.fullmatch(reason) is not None)
 
 
-# The two forms a segment record took before December 25, 2026 for a stop that named something on the machine.
+# The two forms the runner wrote, until its change of December 25, 2026, for a stop that named something on the machine.
 _OLD_PROCESS_STOP = re.compile(r"[^,]+(?:, [^,]+)* is running")
 _OLD_QUIET_STOP = re.compile(r"\S+ asked for quiet timing at \d{2}:\d{2}")
 
@@ -280,10 +280,12 @@ _OLD_QUIET_STOP = re.compile(r"\S+ asked for quiet timing at \d{2}:\d{2}")
 def stop_kind(reason: object) -> str | None:
     """The kind of stop a segment's reason belongs to, or None when it fits no kind.
 
-    A publishable reason is its own kind. Before December 25, 2026 a segment
-    stopped by a process recorded `<names> is running` and one stopped by
-    another job's quiet timing recorded `<job> asked for quiet timing at
-    HH:MM`, and those two forms map to their kinds. Nothing else is guessed.
+    A publishable reason is its own kind. A runner from before the change of
+    December 25, 2026 recorded `<names> is running` for a segment stopped by a
+    process and `<job> asked for quiet timing at HH:MM` for one stopped by
+    another job's quiet timing, and those two forms map to their kinds. A run
+    records them for as long as its checkout keeps that runner, so the date
+    is no cutoff. Nothing else is guessed.
     """
     if publishable_reason(reason):
         return str(reason)
@@ -487,7 +489,7 @@ def run_segment(trainer: Trainer, checkpoint: Path, stop: StopRule, log: Callabl
     return why
 
 
-REBUILD_RULE = "stop reasons recorded before December 25, 2026 reduced to their kind"
+REBUILD_RULE = "stop reasons that named what stopped a segment reduced to their kind"
 
 
 def run_results(checkpoint: Path, *, rebuilt_by: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
