@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -74,12 +75,25 @@ def blocking_process(names: list[str]) -> str | None:
     return f"{', '.join(found)} is running" if found else None
 
 
-def segment_blocker(args) -> str | None:
-    """Why a running segment must save and stop: a named process, or another job's quiet timing."""
-    found = blocking_process(args.block_process)
-    if found or not args.lock_file:
-        return found
-    return quiet_timing_blocker(args.lock_file, args.job_name)
+PROCESS_STOP = "a process named by --block-process is running"
+QUIET_STOP = "another job asked for quiet timing"
+
+
+def segment_blocker(args, log: Callable[[str], None] = lambda line: None) -> str | None:
+    """Why a running segment must save and stop: a named process, or another job's quiet timing.
+
+    The reason becomes the segment's record in the checkpoint and so in the
+    results file, which is published. It names the kind of stop and not the
+    process or the other job, since those names say what else runs on the
+    machine, and the full reason goes to the log alone.
+    """
+    found, kind = blocking_process(args.block_process), PROCESS_STOP
+    if found is None and args.lock_file:
+        found, kind = quiet_timing_blocker(args.lock_file, args.job_name), QUIET_STOP
+    if found is None or "cannot be read" in found:
+        return found  # an unreadable process list or lock file names nothing on the machine
+    log(f"stopping: {found}")
+    return kind
 
 
 def installed_triton() -> str | None:
@@ -199,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         return NOT_STARTED
     # The stop rule starts its clock and its input watch before anything slow happens.
     stop = StopRule(max_seconds=args.max_minutes * 60, idle=idle_seconds if args.idle_minutes > 0 else None,
-                    blocked=lambda: segment_blocker(args))
+                    blocked=lambda: segment_blocker(args, log))
     if args.lock_file:
         append_lock(args.lock_file, "busy", args.job_name, f"training segment {args.size} to step {args.steps}")
     try:

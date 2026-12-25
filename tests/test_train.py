@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -225,12 +226,12 @@ def test_a_quiet_timing_line_stops_a_running_segment_and_the_next_start_waits(sh
                     clock=lambda: next(clock))
     t = Trainer(tiny_cfg(), shards, device="cpu")
     why = run_segment(t, tmp_path / "c.pt", stop, log=lambda s: None)
-    assert why.startswith("timer asked for quiet timing at ")
+    assert why == "another job asked for quiet timing"
     assert t.step == 2 and (tmp_path / "c.pt").exists()  # the first check comes 40 seconds in on the fake clock
     # A game still wins, and without a lock file only the game counts.
     mod.running_processes = lambda: {"game.exe"}
     assert mod.segment_blocker(argparse.Namespace(block_process=["Game.exe"], lock_file=lock,
-                                                  job_name="small-lm-study")) == "game.exe is running"
+                                                  job_name="small-lm-study")) == mod.PROCESS_STOP
     assert mod.segment_blocker(argparse.Namespace(block_process=[], lock_file=None, job_name="x")) is None
     # Once the segment has freed its own line, the next start of the task waits while the quiet timing line holds,
     # through lock_blocker, which held any busy line before this change too.
@@ -238,6 +239,45 @@ def test_a_quiet_timing_line_stops_a_running_segment_and_the_next_start_waits(sh
                     + f"free small-lm-study {datetime.now():%Y-%m-%d %H:%M} CST training segment done\n", encoding="utf-8")
     assert run_script(mod, tmp_path, big_shard, "--lock-file", str(lock), "--idle-minutes", "0") == mod.NOT_STARTED
     assert "timer holds the lock" in capsys.readouterr().out
+
+
+def test_a_stopped_segment_records_the_kind_of_stop_and_only_the_log_names_what_stopped_it(shards, tmp_path,
+                                                                                          monkeypatch):
+    import argparse
+
+    mod = load_script()
+    lines: list[str] = []
+    lock = tmp_path / "heavy.lock"
+    args = argparse.Namespace(block_process=["Game.exe"], lock_file=lock, job_name="small-lm-study")
+
+    def segment(checkpoint):
+        clock = iter(range(0, 1000, 20))
+        stop = StopRule(max_seconds=1e9, blocked=lambda: mod.segment_blocker(args, lines.append), blocked_every=30,
+                        clock=lambda: next(clock))
+        t = Trainer(tiny_cfg(), shards, device="cpu")
+        why = run_segment(t, tmp_path / checkpoint, stop, log=lines.append)
+        return why, json.dumps(t.history["segments"])
+
+    # The results file is built from the segment records, so a game's name must not reach them.
+    monkeypatch.setattr(mod, "running_processes", lambda: {"game.exe", "python.exe"})
+    why, record = segment("a.pt")
+    assert "game" not in record.lower()
+    assert why == "a process named by --block-process is running"
+    assert "stopping: game.exe is running" in lines
+    # Nor the name of another job on the lock.
+    monkeypatch.setattr(mod, "running_processes", lambda: {"python.exe"})
+    lock.write_text(f"busy timer {datetime.now():%Y-%m-%d %H:%M} CST quiet timing of the kernels\n", encoding="utf-8")
+    why, record = segment("b.pt")
+    assert "timer" not in record
+    assert why == "another job asked for quiet timing"
+    assert any(line.startswith("stopping: timer asked for quiet timing at ") for line in lines)
+    # A list or a lock that cannot be read names nothing and is recorded as it is.
+    monkeypatch.setattr(mod, "running_processes", lambda: None)
+    assert mod.segment_blocker(args) == "the process list cannot be read"
+    monkeypatch.setattr(mod, "running_processes", lambda: set())
+    lock.unlink()
+    lock.mkdir()
+    assert mod.segment_blocker(args).startswith("the lock file cannot be read (")
 
 
 def load_script():
