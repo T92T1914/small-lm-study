@@ -19,9 +19,9 @@ start of any fit has not converged.
 Beside the primary fit the file holds amendment 5's exploratory coupled fit
 at each fixed k, on all six runs with the primary fit's grid and stopping
 rules and no leave one out refits. A coupled fit whose kept start has not
-converged, or that reaches no finite objective, is recorded with no
-prediction and the reason, and does not stop the file being written, since
-no hypothesis rests on it.
+converged, that reaches no finite objective or whose parameters fall outside
+the float range is recorded with no prediction and the reason, and does not
+stop the file from being written, since no hypothesis rests on it.
 
 `--grid-stride` keeps one start in every k of each grid and `--max-iter`
 lowers the cap on passes for each start. Both exist for tests. A results file says
@@ -186,6 +186,11 @@ def main(argv: list[str] | None = None) -> int:
         except ArithmeticError as exc:
             entry["withheld"] = f"no prediction: {exc}"
         else:
+            if not all(math.isfinite(v) for v in fit.params.values()):
+                # A results file holds no infinities, so the kept start cannot be written out.
+                entry["withheld"] = "no prediction: a parameter of the kept start is outside the float range"
+                coupled.append(entry)
+                continue
             entry["fit"] = fit.to_dict()
             if fit.converged:
                 entry["prediction"] = sc.coupled_predict(fit.theta, k, sc.MAIN_RUN_N, sc.MAIN_RUN_D)

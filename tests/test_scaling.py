@@ -414,7 +414,6 @@ def test_the_script_refuses_missing_seeds_and_duplicates(script, committed_env, 
         script.main([*map(str, paths), str(paths[0])])
 
 
-
 # Amendment 5's exploratory coupled fit.
 
 COUPLED_TRUE = {"E": 1.69, "A": 406.4, "B": 410.7, "alpha": 0.34, "beta": 0.28, "k": 0.38}
@@ -469,6 +468,7 @@ def test_the_coupled_fit_recovers_a_planted_coupled_law_at_a_fixed_k():
     assert sc.coupled_predict(fit.theta, k, sc.MAIN_RUN_N, sc.MAIN_RUN_D) == pytest.approx(want, abs=1e-8)
     # The additive form fits the same six points almost as well, so they cannot tell the two forms apart.
     primary = sc.fit_primary(runs, grid=sc.primary_grid()[::9])
+    assert primary.converged and primary.objective < 1e-10
     assert sc.primary_predict(primary.theta, sc.MAIN_RUN_N, sc.MAIN_RUN_D) == pytest.approx(want, abs=1e-5)
 
 
@@ -477,7 +477,15 @@ def test_a_coupled_fit_stopped_at_the_cap_has_not_converged():
     assert not fit.converged and fit.status == "iteration_cap"
 
 
-def test_the_script_writes_the_coupled_fits_beside_the_primary_as_exploratory(script, committed_env, tmp_path):
+def test_the_script_writes_the_coupled_fits_beside_the_primary_as_exploratory(script, committed_env, tmp_path,
+                                                                             monkeypatch):
+    real, calls = sc.fit_coupled, []
+
+    def counted(runs, k, **kwargs):
+        calls.append((len(runs), k))
+        return real(runs, k, **kwargs)
+
+    monkeypatch.setattr(script.sc, "fit_coupled", counted)
     paths = write_runs(tmp_path, committed_env)
     out = tmp_path / "results"
     args = ["--results-dir", str(out), "--grid-stride", "30", "--max-iter", "1000", "--name", "t"]
@@ -489,16 +497,16 @@ def test_the_script_writes_the_coupled_fits_beside_the_primary_as_exploratory(sc
     assert [entry["k"] for entry in block["fits"]] == list(sc.COUPLED_K) == doc["settings"]["coupled_k"]
     assert doc["settings"]["coupled_starts"] == doc["settings"]["primary_starts"]
     for entry in block["fits"]:
+        assert set(entry) == {"k", "fit", "prediction", "withheld"}  # one fit each, with no refits inside
         fit = entry["fit"]
         assert fit["runs"] == doc["primary"]["runs"] and fit["starts"] == doc["settings"]["primary_starts"]
         theta = [fit["params"][name] for name in sc.PRIMARY_NAMES]
-        if fit["converged"]:
-            assert entry["withheld"] is None
-            assert entry["prediction"] == sc.coupled_predict(theta, entry["k"], sc.MAIN_RUN_N, sc.MAIN_RUN_D)
-        else:
-            assert entry["prediction"] is None and "did not converge" in entry["withheld"]
-    # No leave one out refit is made for the coupled form, and the primary prediction is unchanged by it.
-    assert set(doc["leave_one_out"][0]["fit"]["params"]) == set(doc["primary"]["params"])
+        assert fit["converged"] and entry["withheld"] is None  # every k converges on these losses and settings
+        assert entry["prediction"] == sc.coupled_predict(theta, entry["k"], sc.MAIN_RUN_N, sc.MAIN_RUN_D)
+    # One coupled fit per k on all six runs, no leave one out refit of the coupled form, and the primary prediction
+    # unchanged by it.
+    assert calls == [(6, k) for k in sc.COUPLED_K]
+    assert len(doc["leave_one_out"]) == 6
     assert doc["prediction"]["loss"] == sc.primary_predict([doc["primary"]["params"][n] for n in sc.PRIMARY_NAMES],
                                                            sc.MAIN_RUN_N, sc.MAIN_RUN_D)
 
@@ -526,3 +534,21 @@ def test_the_script_writes_no_coupled_prediction_from_an_unconverged_or_failed_f
         assert entry["withheld"] == "no prediction: the kept start did not converge (iteration_cap)"
     # The primary prediction is still written, since no hypothesis rests on the coupled fits.
     assert doc["primary"]["converged"] and doc["prediction"]["loss"] > 0
+
+
+def test_a_coupled_fit_with_a_parameter_past_the_float_range_is_withheld(script, committed_env, tmp_path,
+                                                                        monkeypatch):
+    def runaway(runs, k, **kwargs):
+        return sc.Fit(names=sc.PRIMARY_NAMES, theta=[800.0, 5.0, 0.5, 0.3, 0.3], objective=1.0, gradient_max=0.0,
+                      iterations=1, status="gradient", starts=1, starts_converged=1, starts_at_minimum=1,
+                      minimum_prediction_spread=0.0, runs=[r.name for r in runs])
+
+    monkeypatch.setattr(script.sc, "fit_coupled", runaway)
+    paths = write_runs(tmp_path, committed_env)
+    out = tmp_path / "results"
+    args = ["--results-dir", str(out), "--grid-stride", "30", "--max-iter", "1000", "--name", "t"]
+    assert script.main([*map(str, paths), *args]) == 0
+    doc = json.loads((out / "scaling-prediction-t.json").read_text(encoding="utf-8"))
+    for entry in doc["coupled_exploratory"]["fits"]:
+        assert entry["fit"] is None and entry["prediction"] is None
+        assert entry["withheld"] == "no prediction: a parameter of the kept start is outside the float range"
