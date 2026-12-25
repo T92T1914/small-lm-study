@@ -30,6 +30,13 @@ jobs:
           key: hf-gpt2-607a30d783dfa663caf39e06633721c8d4cfcd7e
       - name: Install the locked environment with the CPU build of torch
         run: python -m pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Cache the Inter faces the figures are drawn with
+        uses: actions/cache@v6
+        with:
+          path: data/fonts
+          key: inter-4.1-9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e
+      - name: Fetch the Inter faces when the cache is empty
+        run: test -f data/fonts/Inter-Bold.ttf || python scripts/draw_figures.py fetch-fonts
       - name: Confirm the CPU build of torch was installed
         run: python -c "import sys, torch; sys.exit(torch.version.cuda is not None)"
       - name: Run the tests
