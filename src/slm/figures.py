@@ -210,19 +210,32 @@ class Canvas:
 
     def wrap(self, text: str, weight: int, pt: float, width: float) -> list[str]:
         """Break `text` at spaces so no line is wider than `width`. A word too wide alone is an error."""
-        lines: list[str] = []
+        pieces: list[tuple[str, str]] = []  # (text, what joins it to the piece before)
         for word in text.split(" "):
-            if self.measure(word, weight, pt) > width:
-                raise ValueError(f"{word!r} does not fit in {width:.0f} px at {pt} pt, so change the layout")
-            if lines and self.measure(f"{lines[-1]} {word}", weight, pt) <= width:
-                lines[-1] = f"{lines[-1]} {word}"
+            if self.measure(word, weight, pt) > width and "/" in word:
+                # a path too wide for a line may break after a slash, with no space added
+                parts = word.split("/")
+                pieces.append((parts[0] + "/", " "))
+                pieces += [(p + "/", "") for p in parts[1:-1]]
+                pieces.append((parts[-1], ""))
             else:
-                lines.append(word)
+                pieces.append((word, " "))
+        lines: list[str] = []
+        for piece, joint in pieces:
+            if self.measure(piece, weight, pt) > width:
+                raise ValueError(f"{piece!r} does not fit in {width:.0f} px at {pt} pt, so change the layout")
+            if lines and self.measure(f"{lines[-1]}{joint}{piece}", weight, pt) <= width:
+                lines[-1] = f"{lines[-1]}{joint}{piece}"
+            else:
+                lines.append(piece)
         return lines
 
-    def text(self, x: float, y: float, s: str, weight: int, pt: float, color: str, ha: str = "left"):
-        """Draw one line with the top of its font box at `y`."""
-        t = self.ax.text(x, y, s, fontproperties=self.prop(weight, pt), color=color, ha=ha, va="top")
+    def text(self, x: float, y: float, s: str, weight: int, pt: float, color: str, ha: str = "left",
+             backed: bool = False):
+        """Draw one line with the top of its font box at `y`. A backed label hides the lines behind it."""
+        backing = dict(facecolor=CANVAS, edgecolor="none", pad=px_to_pt(4)) if backed else None
+        t = self.ax.text(x, y, s, fontproperties=self.prop(weight, pt), color=color, ha=ha, va="top",
+                         bbox=backing, zorder=4 if backed else 3)
         self.texts.append(t)
         return t
 
@@ -426,6 +439,195 @@ def draw_throughput(results: dict, edition: Edition, font_dir: Path) -> Drawing:
     return Drawing(canvas, marks, scale, characters)
 
 
+# The contamination figure
+
+SET_NAMES = {
+    "hellaswag": "HellaSwag", "lambada_openai": "LAMBADA", "piqa": "PIQA", "arc_easy": "ARC-Easy",
+    "arc_challenge": "ARC-Challenge", "sciq": "SciQ", "mmlu": "MMLU", "winogrande": "WinoGrande",
+    "gsm8k_test": "GSM8K test",
+}
+CORPUS_NAMES = {"fineweb": "FineWeb", "fineweb-edu": "FineWeb-Edu"}
+
+
+@dataclass(frozen=True)
+class OverlapBar:
+    eval_set: str
+    corpus: str
+    overlapping: int
+    items: int
+    flagged: bool
+
+    @property
+    def fraction(self) -> float:
+        return self.overlapping / self.items
+
+
+def contamination_bars(results: dict) -> list[OverlapBar]:
+    """One bar per evaluation set and corpus, in the results file's order of sets."""
+    bars = []
+    for eval_set in results["eval_sets"]:
+        for corpus in CORPUS_NAMES:
+            entry = results["corpora"][corpus]["sets"][eval_set]
+            if not math.isclose(entry["overlapping"] / entry["items"], entry["overlapping_fraction"], rel_tol=1e-12):
+                raise ValueError(f"{eval_set} in {corpus}: the share is not the overlapping items over the items")
+            if entry["flagged"] != (entry["overlapping_fraction"] > results["flag_fraction"]):
+                raise ValueError(f"{eval_set} in {corpus}: the flag does not follow the threshold")
+            bars.append(OverlapBar(eval_set, corpus, entry["overlapping"], entry["items"], entry["flagged"]))
+    return bars
+
+
+def percent_label(fraction: float, places: int = 2) -> str:
+    return f"{fraction * 100:.{places}f}%"
+
+
+def flag_label(fraction: float) -> str:
+    """The flag as a whole percent, or with one decimal when it is not whole."""
+    return percent_label(fraction, 0 if math.isclose(fraction * 100, round(fraction * 100)) else 1)
+
+
+def overlap_label(bar: OverlapBar) -> str:
+    text = f"{bar.overlapping:,} ({percent_label(bar.fraction)})"
+    return f"{text}, flagged" if bar.flagged else text
+
+
+def contamination_text(results: dict) -> dict[str, str]:
+    bars = contamination_bars(results)
+    flag = flag_label(results["flag_fraction"])
+    flagged = [b for b in bars if b.flagged]
+    if not flagged:
+        title = f"No evaluation set is above the {flag} flag"
+    elif len(flagged) == 1:
+        b = flagged[0]
+        title = f"{SET_NAMES[b.eval_set]} in {CORPUS_NAMES[b.corpus]} is the only set above the {flag} flag"
+    else:
+        title = f"{len(flagged)} pairs of set and corpus are above the {flag} flag"
+    date = _long_date(results["environment"]["recorded_at"][:10])
+    docs = {c: results["corpora"][c]["documents"] for c in CORPUS_NAMES}
+    return {
+        "title": title,
+        "subtitle": (f"Test items that share a word {results['n']} gram with the training shards, "
+                     f"scanned {keep_together(date)}"),
+        "axis": "Share of the set's items",
+        "flag": f"{flag} flag",
+        "footer": (f"Drawn from results/{results['_file_name']}. The scan read every training shard, "
+                   f"{docs['fineweb']:,} FineWeb documents and {docs['fineweb-edu']:,} FineWeb-Edu documents. "
+                   "Filled bars are FineWeb and open bars FineWeb-Edu."),
+    }
+
+
+def draw_contamination(results: dict, edition: Edition, font_dir: Path) -> Drawing:
+    bars = contamination_bars(results)
+    words = contamination_text(results)
+    # every label names its corpus, so the two series never rest on a gray step alone
+    labels = {(b.eval_set, b.corpus): f"{CORPUS_NAMES[b.corpus]} {overlap_label(b)}" for b in bars}
+    largest = max(max(b.fraction for b in bars), results["flag_fraction"])
+    x_end = max(0.10, math.ceil(largest * 1.05 / 0.05) * 0.05)
+    ticks = [i * 0.05 for i in range(int(round(x_end / 0.05)) + 1)]
+    tick_labels = [percent_label(t, 0) for t in ticks]
+    names = [SET_NAMES[s] for s in results["eval_sets"]]
+    characters = "".join(words.values()) + "".join(labels.values()) + "".join(names) + "".join(tick_labels)
+    errors = font_errors(font_dir, characters)
+    if errors:
+        raise ValueError(". ".join(errors))
+
+    m, W = edition.margin, edition.width
+    body = edition.body_pt
+    line = pt_to_px(body) * LINE_SPACING
+    bar_h, row_gap = 34, 34
+
+    def build(height: int) -> tuple[Canvas, list[dict], Any, float]:
+        c = Canvas(W, height, font_dir)
+        # the two bars of a set sit far enough apart that their labels cannot touch
+        probe = c.text(0, 0, "0 (0.00%)", 400, body, TEXT)
+        c.fig.canvas.draw()
+        label_h = probe.get_window_extent(c.fig.canvas.get_renderer()).height
+        probe.remove()
+        c.texts.remove(probe)
+        pair_gap = max(12.0, label_h - bar_h + 6)
+        y = c.paragraph(m, m, words["title"], 700, edition.title_pt, TEXT, W - 2 * m)
+        y = c.paragraph(m, y + 6, words["subtitle"], 400, edition.subtitle_pt, MUTED, W - 2 * m) + 36
+        x0 = m + max(c.measure(n, 600, body) for n in names) + 32
+
+        def widest_span(x0: float) -> float:
+            """Pixels per unit share: the most that keeps each label inside the margin at its bar's end."""
+            limits = [(W - m - 16 - c.measure(labels[(b.eval_set, b.corpus)], 400, body) - x0) / b.fraction
+                      for b in bars if b.fraction > 0]
+            limits.append((W - m - c.measure(tick_labels[-1], 400, body) / 2 - x0) / x_end)
+            return min(limits)
+
+        # A narrow canvas puts each set's name, and each bar's label, on its own line above
+        # the bar, so the bars get the full width.
+        stacked = widest_span(x0) * x_end < 0.35 * (W - 2 * m)
+        if stacked:
+            x0 = m + c.measure(tick_labels[0], 400, body) / 2
+            span = (W - m - c.measure(tick_labels[-1], 400, body) / 2 - x0) / x_end
+        else:
+            span = widest_span(x0)
+        if span <= 0:
+            raise ValueError("the labels leave no room for the bars, so change the layout")
+        x1 = x0 + span * x_end
+        scale = lambda v: x0 + span * v  # noqa: E731
+        flag_x = scale(results["flag_fraction"])
+        c.text(min(max(flag_x - c.measure(words["flag"], 400, body) / 2, x0), W - m - c.measure(words["flag"], 400, body)),
+               y, words["flag"], 400, body, MUTED)
+        y += line + 8
+        plot_top = y
+        marks = []
+        for eval_set in results["eval_sets"]:
+            row_bars = [b for b in bars if b.eval_set == eval_set]
+            if stacked:
+                c.text(m, y, SET_NAMES[eval_set], 600, body, TEXT, backed=True)
+                y += line + 16
+            else:
+                row_mid = y + bar_h + pair_gap / 2
+                c.text(m, row_mid - pt_to_px(body) * 0.62, SET_NAMES[eval_set], 600, body, TEXT)
+            for i, b in enumerate(row_bars):
+                if stacked:
+                    c.text(x0, y, labels[(eval_set, b.corpus)], 400, body,
+                           TEXT if b.flagged or b.corpus == "fineweb" else MUTED, backed=True)
+                    top = y + line
+                    y = top + bar_h + 14
+                else:
+                    top = y + i * (bar_h + pair_gap)
+                xb = scale(b.fraction)
+                filled = b.corpus == "fineweb"
+                lw = 0 if filled else 2.5
+                if b.overlapping:  # a zero draws no bar, and its label says so
+                    c.ax.add_patch(_rectangle(x0 + lw / 2, top + lw / 2, max(xb - x0 - lw, 0), bar_h - lw, filled,
+                                              lw, gid=f"{eval_set}-{b.corpus}"))
+                if not stacked:
+                    c.text(xb + 16, top + bar_h / 2 - pt_to_px(body) * 0.62, labels[(eval_set, b.corpus)],
+                           400, body, TEXT if b.flagged or filled else MUTED, backed=True)
+                marks.append(dict(eval_set=eval_set, corpus=b.corpus, value=b.fraction, x=xb, y=top))
+            y += row_gap if stacked else 2 * bar_h + pair_gap + row_gap
+        plot_bottom = y - row_gap + 12
+        c.ax.plot([flag_x, flag_x], [plot_top - 4, plot_bottom], color=BORDER, lw=px_to_pt(2),
+                  linestyle=(0, (4, 3)), zorder=1, gid="flag")
+        axis_y = plot_bottom + 4
+        c.ax.plot([x0, x1], [axis_y, axis_y], color=BORDER, lw=px_to_pt(2), solid_capstyle="butt")
+        for t, label in zip(ticks, tick_labels):
+            xt = scale(t)
+            c.ax.plot([xt, xt], [axis_y, axis_y + 12], color=BORDER, lw=px_to_pt(2), solid_capstyle="butt",
+                      gid=f"tick-{label}")
+            c.text(xt, axis_y + 20, label, 400, body, TEXT, "center")
+        y = axis_y + 20 + line
+        y = c.paragraph(x0, y + 4, words["axis"], 400, body, MUTED, W - m - x0)
+        y = c.paragraph(m, y + 36, words["footer"], 600, edition.footer_pt, MUTED, W - 2 * m)
+        return c, marks, scale, y
+
+    _, _, _, bottom = build(3000)
+    height = int(math.ceil(bottom + FOOTER_SPACE))
+    canvas, marks, scale, _ = build(height)
+    return Drawing(canvas, marks, scale, characters)
+
+
+def _rectangle(x: float, y: float, w: float, h: float, filled: bool, lw_px: float, gid: str):
+    from matplotlib.patches import Rectangle
+
+    return Rectangle((x, y), w, h, facecolor=TEXT if filled else CANVAS, edgecolor=TEXT,
+                     linewidth=px_to_pt(lw_px), zorder=2, gid=gid)
+
+
 # Output and receipt
 
 
@@ -489,7 +691,11 @@ def load_results(path: Path) -> dict:
     return doc
 
 
-FIGURE_SOURCES = {"throughput": "results/throughput-2026-12-23.json"}
+FIGURE_SOURCES = {
+    "throughput": "results/throughput-2026-12-23.json",
+    "contamination": "results/contamination-2026-12-23.json",
+}
+DRAWERS = {"throughput": draw_throughput, "contamination": draw_contamination}
 
 
 def draw_all(font_dir: Path, out_dir: Path = FIGURES_DIR, root: Path = REPO_ROOT) -> dict[str, dict]:
@@ -500,7 +706,7 @@ def draw_all(font_dir: Path, out_dir: Path = FIGURES_DIR, root: Path = REPO_ROOT
         results = load_results(source)
         outputs = []
         for edition in EDITIONS:
-            drawing = draw_throughput(results, edition, font_dir)
+            drawing = DRAWERS[name](results, edition, font_dir)
             errors = layout_errors(drawing.canvas, edition.margin, FOOTER_SPACE)
             if errors:
                 raise ValueError(f"{name} {edition.name}: " + ". ".join(errors))

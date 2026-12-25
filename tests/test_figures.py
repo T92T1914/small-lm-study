@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import shutil
+from collections import Counter
 import zipfile
 from pathlib import Path
 
@@ -168,9 +169,11 @@ def test_each_mark_sits_at_its_results_value(edition):
 
 
 @needs_fonts
+@pytest.mark.parametrize("name", sorted(figures.FIGURE_SOURCES))
 @pytest.mark.parametrize("edition", figures.EDITIONS, ids=lambda e: e.name)
-def test_every_label_is_inside_the_canvas_and_apart_from_the_others(edition):
-    drawing = figures.draw_throughput(results(), edition, font_dir())
+def test_every_label_is_inside_the_canvas_and_apart_from_the_others(edition, name):
+    doc = figures.load_results(REPO_ROOT / figures.FIGURE_SOURCES[name])
+    drawing = figures.DRAWERS[name](doc, edition, font_dir())
     assert figures.layout_errors(drawing.canvas, edition.margin, figures.FOOTER_SPACE) == []
     assert drawing.canvas.width == edition.width
 
@@ -209,11 +212,122 @@ def test_drawing_again_gives_the_committed_figures(tmp_path):
     compressed bytes can depend on the zlib build."""
     from PIL import Image
 
-    for edition in figures.EDITIONS:
-        drawing = figures.draw_throughput(results(), edition, font_dir())
-        paths = figures.save(drawing.canvas, tmp_path / f"throughput-{edition.name}")
-        committed = figures.FIGURES_DIR / f"throughput-{edition.name}"
-        assert paths["svg"].read_bytes() == committed.with_suffix(".svg").read_bytes()
-        with Image.open(paths["png"]) as new, Image.open(committed.with_suffix(".png")) as old:
-            assert new.size == old.size and new.mode == old.mode
-            assert new.tobytes() == old.tobytes()
+    for name, rel in figures.FIGURE_SOURCES.items():
+        for edition in figures.EDITIONS:
+            drawing = figures.DRAWERS[name](figures.load_results(REPO_ROOT / rel), edition, font_dir())
+            paths = figures.save(drawing.canvas, tmp_path / f"{name}-{edition.name}")
+            committed = figures.FIGURES_DIR / f"{name}-{edition.name}"
+            assert paths["svg"].read_bytes() == committed.with_suffix(".svg").read_bytes(), committed.name
+            with Image.open(paths["png"]) as new, Image.open(committed.with_suffix(".png")) as old:
+                assert new.size == old.size and new.mode == old.mode
+                assert new.tobytes() == old.tobytes(), committed.name
+
+
+CONTAMINATION = REPO_ROOT / figures.FIGURE_SOURCES["contamination"]
+
+
+def contamination() -> dict:
+    return figures.load_results(CONTAMINATION)
+
+
+def test_bars_are_the_results_file_counts():
+    doc = json.loads(CONTAMINATION.read_text(encoding="utf-8"))
+    bars = figures.contamination_bars(contamination())
+    assert len(bars) == 2 * len(doc["eval_sets"])
+    for b in bars:
+        entry = doc["corpora"][b.corpus]["sets"][b.eval_set]
+        assert (b.overlapping, b.items, b.flagged) == (entry["overlapping"], entry["items"], entry["flagged"])
+    sciq_edu = next(b for b in bars if (b.eval_set, b.corpus) == ("sciq", "fineweb-edu"))
+    assert figures.overlap_label(sciq_edu) == "90 (9.00%), flagged"  # worked by hand: 90 of 1,000
+
+
+@pytest.mark.parametrize("field, value", [("overlapping_fraction", 0.5), ("flagged", True)])
+def test_a_share_or_flag_that_disagrees_with_the_counts_is_refused(field, value):
+    doc = contamination()
+    doc["corpora"]["fineweb"]["sets"]["piqa"][field] = value
+    with pytest.raises(ValueError, match="piqa in fineweb"):
+        figures.contamination_bars(doc)
+
+
+def test_the_contamination_title_follows_the_flags():
+    doc = contamination()
+    assert figures.contamination_text(doc)["title"] == "SciQ in FineWeb-Edu is the only set above the 5% flag"
+    doc["flag_fraction"] = 0.10
+    for corpus in doc["corpora"].values():
+        for entry in corpus["sets"].values():
+            entry["flagged"] = False
+    assert figures.contamination_text(doc)["title"] == "No evaluation set is above the 10% flag"
+    doc["flag_fraction"] = 0.02
+    for corpus in doc["corpora"].values():
+        for entry in corpus["sets"].values():
+            entry["flagged"] = entry["overlapping_fraction"] > 0.02
+    assert figures.contamination_text(doc)["title"] == "4 pairs of set and corpus are above the 2% flag"
+
+
+@needs_fonts
+@pytest.mark.parametrize("edition", figures.EDITIONS, ids=lambda e: e.name)
+def test_each_bar_ends_at_its_share(edition):
+    doc = contamination()
+    drawing = figures.draw_contamination(doc, edition, font_dir())
+    patches = {p.get_gid(): p for p in drawing.canvas.ax.patches if p.get_gid()}
+    bars = figures.contamination_bars(doc)
+    assert len(drawing.marks) == len(bars)
+    for b, mark in zip(bars, drawing.marks):
+        assert (mark["eval_set"], mark["corpus"], mark["value"]) == (b.eval_set, b.corpus, b.fraction)
+        gid = f"{b.eval_set}-{b.corpus}"
+        if b.overlapping == 0:
+            assert gid not in patches  # a zero is a label, not a bar
+            continue
+        p = patches[gid]
+        assert p.get_x() + p.get_width() + p.get_linewidth() * figures.DPI / 72 / 2 == pytest.approx(mark["x"])
+        assert mark["x"] == pytest.approx(drawing.scale(b.fraction))
+    # every label, rebuilt here from the counts alone
+    names = {"fineweb": "FineWeb", "fineweb-edu": "FineWeb-Edu"}
+    texts = Counter(t.get_text() for t in drawing.canvas.texts)
+    expected = Counter()
+    for corpus, name in names.items():
+        for eval_set, entry in doc["corpora"][corpus]["sets"].items():
+            share = 100 * entry["overlapping"] / entry["items"]
+            expected[f"{name} {entry['overlapping']:,} ({share:.2f}%)" + (", flagged" if share > 5 else "")] += 1
+    assert sum(expected.values()) == 18
+    for label, count in expected.items():
+        assert texts[label] == count, label
+    # bars start at zero, and the ticks and the flag line sit at their values
+    zero = drawing.scale(0)
+    for p in patches.values():
+        assert p.get_x() - p.get_linewidth() * figures.DPI / 72 / 2 == pytest.approx(zero)
+    lines = {ln.get_gid(): ln for ln in drawing.canvas.ax.lines if ln.get_gid()}
+    assert list(lines["flag"].get_xdata()) == pytest.approx([drawing.scale(doc["flag_fraction"])] * 2)
+    for share in (0.0, 0.05, 0.10):
+        assert list(lines[f"tick-{share * 100:.0f}%"].get_xdata()) == pytest.approx([drawing.scale(share)] * 2)
+
+
+def test_the_doc_table_matches_the_results_file():
+    """The figure and the table in docs/data/eval-sets.md show the same counts."""
+    doc = json.loads(CONTAMINATION.read_text(encoding="utf-8"))
+    text = (REPO_ROOT / "docs/data/eval-sets.md").read_text(encoding="utf-8")
+    section = text.split("## Contamination scan", 1)[1]
+    rows = {}
+    for line in section.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 5 and cells[1].replace(",", "").isdigit():
+            rows[cells[0]] = cells
+    for eval_set, name in figures.SET_NAMES.items():
+        cells = rows[name]
+        for corpus, column in (("fineweb", 3), ("fineweb-edu", 4)):
+            bar = figures.OverlapBar(eval_set, corpus, **{
+                k: doc["corpora"][corpus]["sets"][eval_set][k] for k in ("overlapping", "items", "flagged")})
+            assert cells[column] == figures.overlap_label(bar), (name, corpus)
+        assert cells[1] == f"{doc['corpora']['fineweb']['sets'][eval_set]['items']:,}"
+
+
+def test_a_flag_that_is_not_a_whole_percent_keeps_its_decimal():
+    assert figures.flag_label(0.05) == "5%"
+    assert figures.flag_label(0.025) == "2.5%"
+
+
+@needs_fonts
+def test_a_long_path_breaks_after_a_slash_without_a_space():
+    canvas = figures.Canvas(400, 200, font_dir())
+    lines = canvas.wrap("Drawn from results/contamination-2026-12-23.json.", 600, 33, 864)
+    assert lines == ["Drawn from results/", "contamination-2026-12-23.json."]

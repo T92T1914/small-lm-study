@@ -1,0 +1,30 @@
+{
+  "source": {
+    "path": "results/contamination-2026-12-23.json",
+    "sha256": "2cb731dce15780a994ad1a497ce6337ec19d8b214e31135924739c7a960142a9"
+  },
+  "renderer": {
+    "files": [
+      "src/slm/figures.py",
+      "scripts/draw_figures.py"
+    ],
+    "sha256": "9ffdc92b9306ba8556d4ef506281cbe59cdd1b0740f7d75ce4f806c76317493c",
+    "matplotlib": "3.11.2",
+    "pillow": "13.0.0"
+  },
+  "fonts": {
+    "Inter-Regular.ttf": "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82",
+    "Inter-SemiBold.ttf": "78a843fade9d4612a5567302fb595b56976eb5fcebf4fea5a5912d638bafcde3",
+    "Inter-Bold.ttf": "288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f"
+  },
+  "font_release": {
+    "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
+    "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
+  },
+  "outputs": {
+    "figures/contamination-narrow.png": "b8e1104a2e0a4d56f22e005dcbba812be2a6df5ab216a794480de33533d39e33",
+    "figures/contamination-narrow.svg": "1aeb9ab2cb79a46fea6c03820218b1473c5787653a526648b52850668ec670f9",
+    "figures/contamination-wide.png": "db79714bfc5532640c3f8e556283ac2c4c3b357e6a04e2c607d9365b34eeba7c",
+    "figures/contamination-wide.svg": "03387c8dd269bd367c561d9b12a6e7e59fb9a1b228690dbfc6658cbbe19e7e49"
+  }
+}
