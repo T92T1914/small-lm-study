@@ -315,10 +315,11 @@ def test_the_scoring_page_describes_the_chance_label_the_protocol_defines():
     names = {"winogrande": "WinoGrande", "arc_challenge": "ARC-Challenge"}
     for task, metric in evalstats.CHANCE_LABELED.items():
         assert f"{names[task]} `{metric}` row" in sections["Statistics from the samples"], task
-    # The Limits section must not still say the label waits for a definition amendment 6 gave.
-    limits = sections["Limits"].lower()
-    for stale in ("does not label", "does not yet define", "not yet defined", "undefined"):
-        assert stale not in limits, stale
+    # The Limits section ties the label to amendment 6 and no longer says the label waits for a definition.
+    limits = sections["Limits"]
+    assert "amendment 6" in limits
+    for stale in ("does not label", "does not yet define", "not yet defined"):
+        assert stale not in limits.lower(), stale
 
 
 def test_a_winogrande_score_is_at_chance_inside_the_exact_interval_and_not_just_outside_it():
