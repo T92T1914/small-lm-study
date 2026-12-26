@@ -1,0 +1,164 @@
+{
+  "environment": {
+    "schema_version": 1,
+    "recorded_at": "2026-12-26T12:59:06+00:00",
+    "revision": "6fd969fbb8a5d1fe55fa354090d4daea54fea020",
+    "revision_dirty": false,
+    "protocol_sha256": "1db9e37c897c6ac7448300557dc7bc3fc2c241ff1674c56c6db521a7542dd05c",
+    "python": "3.13.3",
+    "os": "Windows-11-10.0.26300-SP0",
+    "platform": "native-windows",
+    "torch": "2.15.0+cu132",
+    "triton": "3.9.0.post30",
+    "cuda": "13.2",
+    "cudnn": 92600,
+    "device": "cuda",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "driver": "621.47",
+    "compute_capability": "8.9",
+    "clocks_mhz": {
+      "sm": 2520.0,
+      "memory": 10701.0,
+      "max_sm": 3105.0,
+      "max_memory": 10501.0
+    },
+    "power_limit_w": 450.0,
+    "float32_matmul_precision": "highest",
+    "cuda_matmul_fp32_precision": "none",
+    "triton_fp_fusion": null,
+    "peak_memory_bytes": 826651136,
+    "attention_backend": "efficient",
+    "attention_probe": {
+      "device": "cuda",
+      "dtype": "float32",
+      "shape": [
+        1,
+        12,
+        128,
+        64
+      ],
+      "is_causal": true,
+      "requires_grad": false
+    }
+  },
+  "kind": "evaluation",
+  "model": {
+    "name": "gpt2",
+    "repository": "openai-community/gpt2",
+    "revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+  },
+  "task": "winogrande",
+  "shots": 0,
+  "purpose": "final",
+  "ledger_entry": {
+    "time": "2026-12-26T12:59:06+00:00",
+    "model": "gpt2",
+    "task": "winogrande",
+    "shots": 0,
+    "purpose": "final",
+    "run": null,
+    "reason": null,
+    "revision": "6fd969fbb8a5d1fe55fa354090d4daea54fea020",
+    "revision_dirty": false,
+    "protocol_sha256": "1db9e37c897c6ac7448300557dc7bc3fc2c241ff1674c56c6db521a7542dd05c"
+  },
+  "results": {
+    "winogrande": {
+      "name": "winogrande",
+      "alias": "winogrande",
+      "sample_len": 1267,
+      "acc,none": 0.516179952644041,
+      "acc_stderr,none": 0.014045126130978676
+    }
+  },
+  "group_subtasks": {},
+  "versions": {
+    "winogrande": 1.0
+  },
+  "n_shot": {
+    "winogrande": 0
+  },
+  "n_samples": {
+    "winogrande": {
+      "original": 1267,
+      "effective": 1267
+    }
+  },
+  "task_configs": {
+    "winogrande": {
+      "task": "winogrande",
+      "dataset_path": "allenai/winogrande",
+      "dataset_name": "winogrande_xl",
+      "training_split": "train",
+      "validation_split": "validation",
+      "doc_to_text": "def doc_to_text(doc):\n    answer_to_num = {\"1\": 0, \"2\": 1}\n    return answer_to_num[doc[\"answer\"]]\n",
+      "doc_to_target": "def doc_to_target(doc):\n    idx = doc[\"sentence\"].index(\"_\") + 1\n    return doc[\"sentence\"][idx:].strip()\n",
+      "unsafe_code": false,
+      "doc_to_choice": "def doc_to_choice(doc):\n    idx = doc[\"sentence\"].index(\"_\")\n    options = [doc[\"option1\"], doc[\"option2\"]]\n    return [doc[\"sentence\"][:idx] + opt for opt in options]\n",
+      "description": "",
+      "target_delimiter": " ",
+      "fewshot_delimiter": "\n\n",
+      "fewshot_config": {
+        "sampler": "default",
+        "split": null,
+        "process_docs": null,
+        "fewshot_indices": null,
+        "samples": null,
+        "doc_to_text": "<function doc_to_text at 0x0000026E4DA9B880>",
+        "doc_to_choice": "<function doc_to_choice at 0x0000026E4DA99080>",
+        "doc_to_target": "<function doc_to_target at 0x0000026E4DA99C60>",
+        "gen_prefix": null,
+        "fewshot_delimiter": "\n\n",
+        "target_delimiter": " "
+      },
+      "num_fewshot": 0,
+      "metric_list": [
+        {
+          "metric": "acc",
+          "aggregation": "mean",
+          "higher_is_better": true
+        }
+      ],
+      "output_type": "multiple_choice",
+      "repeats": 1,
+      "should_decontaminate": true,
+      "doc_to_decontamination_query": "sentence",
+      "metadata": {
+        "version": 1.0,
+        "config_source": "C:\\Users\\Strix\\repos\\_desk\\small-lm-study\\env\\venv\\Lib\\site-packages\\lm_eval\\tasks\\winogrande\\default.yaml"
+      }
+    }
+  },
+  "harness_config": {
+    "model": "hf",
+    "model_args": {
+      "pretrained": "openai-community/gpt2",
+      "revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+      "dtype": "float32"
+    },
+    "model_num_parameters": 124439808,
+    "model_dtype": "torch.float32",
+    "model_revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+    "model_sha": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+    "batch_size": 16,
+    "batch_sizes": [],
+    "device": "cuda",
+    "use_cache": null,
+    "limit": null,
+    "bootstrap_iters": 100000,
+    "gen_kwargs": null,
+    "random_seed": 0,
+    "numpy_seed": 1234,
+    "torch_seed": 1234,
+    "fewshot_seed": 1234
+  },
+  "lm_eval_version": "0.4.13",
+  "transformers_version": "5.27.1",
+  "datasets_version": "5.2.0",
+  "samples_file": "eval-gpt2-winogrande-0shot-final.jsonl",
+  "samples_sha256": "c2fb1600d074ef50162a91e2c583aab169b8d543dab665a4eca3cae41266614d",
+  "samples_count": 1267,
+  "questions_scored": 1267,
+  "questions_match_protocol": true,
+  "settings_follow_protocol": true
+}
