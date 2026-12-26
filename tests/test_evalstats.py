@@ -304,6 +304,24 @@ def test_the_chance_label_follows_the_protocol_block_and_the_table():
         assert block["evaluation"]["tasks"][task]["metrics"] == [metric]
 
 
+def scoring_page_sections() -> dict[str, str]:
+    text = (ROOT / "docs" / "scoring.md").read_text(encoding="utf-8")
+    parts = text.split("\n## ")
+    return {part.split("\n", 1)[0].strip(): part for part in parts[1:]}
+
+
+def test_the_scoring_page_describes_the_chance_label_the_protocol_defines():
+    sections = scoring_page_sections()
+    names = {"winogrande": "WinoGrande", "arc_challenge": "ARC-Challenge"}
+    for task, metric in evalstats.CHANCE_LABELED.items():
+        assert f"{names[task]} `{metric}` row" in sections["Statistics from the samples"], task
+    # The Limits section ties the label to amendment 6 and no longer says the label waits for a definition.
+    limits = sections["Limits"]
+    assert "amendment 6" in limits
+    for stale in ("does not label", "does not yet define", "not yet defined"):
+        assert stale not in limits.lower(), stale
+
+
 def test_a_winogrande_score_is_at_chance_inside_the_exact_interval_and_not_just_outside_it():
     n = 1267
     edge = next(k for k in range(n // 2, n) if outside_at_half(k, n))
