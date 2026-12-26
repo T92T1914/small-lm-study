@@ -78,3 +78,44 @@ def test_every_named_file_exists():
     assert paths, "the checklist names no files"
     for rel in sorted(paths):
         assert (REPO_ROOT / rel).exists(), rel
+
+
+# The script a reader runs to rebuild each kind of results file. Training runs are written by
+# src/slm/train.py, which scripts/train.py drives.
+SCRIPT_FOR_KIND = {
+    "training_run": "scripts/train.py",
+    "scaling_prediction": "scripts/fit_scaling.py",
+    "gemm_benchmark": "scripts/gemm_bench.py",
+    "throughput_measurement": "scripts/measure_throughput.py",
+    "contamination_scan": "scripts/scan_contamination.py",
+    "evaluation": "scripts/score.py",
+    "induction_scores": "scripts/induction_study.py",
+    "activation_patching": "scripts/induction_study.py",
+}
+
+
+def scripts_named_in_2e(text: str) -> set[str]:
+    where = next(w for item, _status, w in rows(text) if item == "2e")
+    return set(re.findall(r"`(scripts/[^`]+)`", where))
+
+
+def results_kinds() -> set[str]:
+    import json
+
+    return {json.loads(p.read_text(encoding="utf-8")).get("kind") for p in (REPO_ROOT / "results").glob("*.json")}
+
+
+def test_row_2e_names_the_script_of_every_committed_results_file():
+    kinds = results_kinds()
+    unknown = kinds - SCRIPT_FOR_KIND.keys()
+    assert not unknown, f"results kinds with no script listed here: {sorted(unknown)}"
+    named = scripts_named_in_2e(DOC.read_text(encoding="utf-8"))
+    missing = {SCRIPT_FOR_KIND[k] for k in kinds} - named
+    assert not missing, f"row 2e leaves out {sorted(missing)}"
+
+
+def test_row_2e_without_the_training_script_fails():
+    text = DOC.read_text(encoding="utf-8")
+    assert "training_run" in results_kinds()
+    named = scripts_named_in_2e(text.replace("`scripts/train.py`", "train.py"))
+    assert SCRIPT_FOR_KIND["training_run"] not in named
