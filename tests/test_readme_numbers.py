@@ -78,6 +78,9 @@ def no_other_set_flagged() -> bool:
 
 FIRST_SWEEP_RUN = "sweep-S1-seed0.json"
 SECOND_SWEEP_RUN = "sweep-S1-80tpp-seed0.json"
+THIRD_SWEEP_RUN = "sweep-S2-seed0.json"
+# Layers, heads and width of each sweep size, as the protocol's size table gives them.
+SWEEP_SHAPES = {"S1": (6, 6, 384), "S2": (8, 8, 512)}
 
 
 def protocol_parameters(size: str) -> int:
@@ -86,18 +89,24 @@ def protocol_parameters(size: str) -> int:
     return int(match.group(1).replace(",", ""))
 
 
-def s1_sweep_run(name: str) -> str:
-    """A sweep run of size S1 as the README states it, or a mismatch when its size or validation is another."""
+def sweep_run(name: str, size: str) -> str:
+    """A sweep run as the README states it, or a mismatch when its size or validation is another."""
     run = results(name)
     model = run["config"]["model"]
-    if (model["n_layer"], model["n_head"], model["n_embd"]) != (6, 6, 384):
+    if (model["n_layer"], model["n_head"], model["n_embd"]) != SWEEP_SHAPES[size]:
         return "a run of another size"
     final = run["final_validation"]
     if (final["shard"], final["tokens"], final["step"]) != ("fineweb_val_000000.bin", 99_999_999, run["steps"]):
         return "a run validated on something other than the whole shard"
     return (f"{final['loss']:.4f} nats per token over the whole FineWeb validation shard after "
-            f"{run['tokens'] / 1e9:.3f} billion tokens, {round(run['tokens'] / protocol_parameters('S1'))} tokens per "
+            f"{run['tokens'] / 1e9:.3f} billion tokens, {round(run['tokens'] / protocol_parameters(size))} tokens per "
             f"parameter")
+
+
+def shape_in_protocol(size: str) -> bool:
+    """Whether the protocol's size table gives the layers, width and heads the README's sweep shapes assume."""
+    layers, heads, width = SWEEP_SHAPES[size]
+    return re.search(rf"^\| {size} \| {layers} \| {width} \| {heads} \|", protocol(), re.M) is not None
 
 
 def lock_pin(package: str) -> str:
@@ -132,9 +141,11 @@ MEASURED = [
      lambda: f"with {sciq_edu()['overlapping']} of its {sciq_edu()['items']:,} test items sharing a "
              f"{contamination()['n']} gram with the training text"),
     ("4.8607 nats per token over the whole FineWeb validation shard after 0.607 billion tokens, 20 tokens per parameter",
-     lambda: s1_sweep_run(FIRST_SWEEP_RUN)),
+     lambda: sweep_run(FIRST_SWEEP_RUN, "S1")),
     ("4.0325 nats per token over the whole FineWeb validation shard after 2.427 billion tokens, 80 tokens per parameter",
-     lambda: s1_sweep_run(SECOND_SWEEP_RUN)),
+     lambda: sweep_run(SECOND_SWEEP_RUN, "S1")),
+    ("4.1732 nats per token over the whole FineWeb validation shard after 1.030 billion tokens, 20 tokens per parameter",
+     lambda: sweep_run(THIRD_SWEEP_RUN, "S2")),
     ("finds no other set above 5% in either corpus",
      lambda: f"finds no other set above {percent(contamination()['flag_fraction'])} in either corpus"
              if no_other_set_flagged() and flagged(sciq_edu()) else "the flagged sets changed"),
@@ -155,12 +166,17 @@ FIXED = [
     ("H5", "the name of a hypothesis in the protocol",
      lambda: "**H5.**" in protocol(), None),
     ("Windows 11", "the name of the operating system", lambda: throughput()["environment"]["os"].startswith("Windows-11-"), None),
-    ("December 25, 2026", "the date this account of the repository was written", None, 1),
+    ("December 26, 2026", "the date this account of the repository was written", None, 1),
     ("30.3 million parameters", "the design size of the smallest sweep model, N = 30,339,456 at vocabulary 50,257 "
      "in the protocol, the shape the first sweep run trained",
-     lambda: round(protocol_parameters("S1") / 1e6, 1) == 30.3
+     lambda: round(protocol_parameters("S1") / 1e6, 1) == 30.3 and shape_in_protocol("S1")
      and results(FIRST_SWEEP_RUN)["config"]["model"]["n_layer"] == 6
      and results(FIRST_SWEEP_RUN)["config"]["model"]["n_embd"] == 384, 1),
+    ("51.5 million parameters", "the design size of the second sweep model, N = 51,475,968 at vocabulary 50,257 "
+     "in the protocol, the shape the third sweep run trained",
+     lambda: round(protocol_parameters("S2") / 1e6, 1) == 51.5 and shape_in_protocol("S2")
+     and results(THIRD_SWEEP_RUN)["config"]["model"]["n_layer"] == 8
+     and results(THIRD_SWEEP_RUN)["config"]["model"]["n_embd"] == 512, 1),
     ("December 23, 2026", "the date of the measured run and the scan",
      lambda: throughput()["environment"]["recorded_at"].startswith("2026-12-23")
      and contamination()["environment"]["recorded_at"].startswith("2026-12-23"), None),
