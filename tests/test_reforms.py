@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 
@@ -100,8 +101,6 @@ def scripts_named_in_2e(text: str) -> set[str]:
 
 
 def results_kinds() -> set[str]:
-    import json
-
     return {json.loads(p.read_text(encoding="utf-8")).get("kind") for p in (REPO_ROOT / "results").glob("*.json")}
 
 
