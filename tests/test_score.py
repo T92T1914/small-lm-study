@@ -7,6 +7,7 @@ import importlib.util
 import json
 import math
 import re
+import subprocess
 from importlib.metadata import distribution, version
 from pathlib import Path
 
@@ -422,3 +423,12 @@ def test_monitoring_is_not_a_purpose_of_this_script(score, tmp_path):
     with pytest.raises(SystemExit):
         score.main(["--model", "gpt2", "--task", "hellaswag", "--shots", "0", "--purpose", "monitoring",
                     "--results-dir", str(tmp_path / "results")])
+
+
+def test_a_checkout_keeps_the_bytes_of_every_samples_file():
+    """The results file records the SHA-256 of the samples file, so git must not change its line ends on any platform."""
+    out = subprocess.run(["git", "check-attr", "text", "--", "results/samples/eval-gpt2-hellaswag-0shot-final.jsonl"],
+                         cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout
+    assert out.strip().endswith("text: unset"), out
+    for path in sorted((REPO_ROOT / "results" / "samples").glob("*.jsonl")):
+        assert b"\r\n" not in path.read_bytes(), path.name

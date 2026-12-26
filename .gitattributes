@@ -1,2 +1,4 @@
 figures/*.png binary
 figures/*.svg binary
+# Each results file records the SHA-256 of its samples file as the scorer wrote it, so no checkout may change its line ends.
+results/samples/*.jsonl -text
