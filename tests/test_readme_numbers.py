@@ -103,6 +103,15 @@ def sweep_run(name: str, size: str) -> str:
             f"parameter")
 
 
+def committed_sweep_runs() -> str:
+    """The lead's count of committed sweep runs, from the sweep results files and the protocol's six runs."""
+    if "All six runs use seed 0" not in protocol():
+        return "the protocol's number of sweep runs changed"
+    count = len(list(RESULTS.glob("sweep-*.json")))
+    words = ("no", "one", "two", "three", "four", "five", "six")
+    return f"the results of the first {words[count]} of the six scaling sweep runs are committed"
+
+
 def shape_in_protocol(size: str) -> bool:
     """Whether the protocol's size table gives the layers, width and heads the README's sweep shapes assume."""
     layers, heads, width = SWEEP_SHAPES[size]
@@ -140,6 +149,7 @@ MEASURED = [
     ("with 90 of its 1,000 test items sharing a 13 gram with the training text",
      lambda: f"with {sciq_edu()['overlapping']} of its {sciq_edu()['items']:,} test items sharing a "
              f"{contamination()['n']} gram with the training text"),
+    ("the results of the first three of the six scaling sweep runs are committed", committed_sweep_runs),
     ("4.8607 nats per token over the whole FineWeb validation shard after 0.607 billion tokens, 20 tokens per parameter",
      lambda: sweep_run(FIRST_SWEEP_RUN, "S1")),
     ("4.0325 nats per token over the whole FineWeb validation shard after 2.427 billion tokens, 80 tokens per parameter",
