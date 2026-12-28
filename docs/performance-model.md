@@ -1,6 +1,6 @@
 # Performance model
 
-This file holds the throughput predictions for training on the RTX 4090. They were committed before any timing run, and `git merge-base --is-ancestor` on this file's commit and the first timing results file shows the order. Chapter 1 of `PROTOCOL.md` fixes how they are checked: every prediction that misses its measurement by more than 25% carries a reason or the words not explained, and differences under 3% count as noise.
+This file holds the throughput predictions for training on the RTX 4090. They were committed in `f991c03` at 13:10 CST on December 23, 2026, 91 minutes before the first timing, and `git merge-base --is-ancestor f991c03 98f7fb2` shows the order. Chapter 1 of `PROTOCOL.md` fixes how they are checked: every prediction that misses its measurement by more than 25% carries a reason or the words not explained, and differences under 3% count as noise.
 
 ## FLOPs per token
 
@@ -79,7 +79,7 @@ Every miss over 25% and its reason:
 1. Short window and end to end throughput at S1, S2 and S3, 28% to 39% too low, and both utilization columns of the prediction table, which scale with throughput and miss by the same shares. The predicted column against the ceiling used the predicted 150 TFLOPS. Against that same figure the measured utilization is 56%, 61%, 67% and 68% at S1 to S4. The products alone do not account for the throughput gap. At the short window rate, with the measured ceiling and shares in place of the predicted ones, the model's GEMM time falls by 18% of the gap at S1 and by 34% to 37% at S2 to S4. The rest of the gap lies in the attention, memory bound and optimizer terms: the measured step leaves 48% of their predicted time at S1 and 60% to 65% at the other sizes. The model counted the memory bound bytes as if `torch.compile` fused none of the elementwise work, and the constants table says fusion could lower them. That is the likely reason, inferred from these totals. No kernel trace was taken, so the split among the three terms is not measured.
 2. Layer product share at S1 and S2, 26% and 29% too low. The prediction had the share rise with the width. The measurement does not rise with the width: S2 at width 512 reached 95% and S4 at 768 reached 89%. Not explained.
 
-The end to end figures are derived from timed parts, as the section above describes, and the first segment of the sweep checks them against wall time. Validation was timed without the compiler: one pass over 10,485,760 tokens took 16.0 s at S1 and 41.8 s at S4. These are native Windows numbers only. No WSL2 run was made.
+The end to end figures are derived from timed parts, as the section above describes. Validation was timed without the compiler: one pass over 10,485,760 tokens took 16.0 s at S1 and 41.8 s at S4. These are native Windows numbers only. No WSL2 run was made.
 
 ## Limits
 
