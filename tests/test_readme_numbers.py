@@ -132,6 +132,15 @@ def doc_gigabytes(path: str) -> float:
     return float(match.group(1))
 
 
+def second_run_stop() -> str:
+    """The first segment of the second sweep run, which a named process ended, and the segment after it."""
+    doc = results(SECOND_SWEEP_RUN)
+    first, second = doc["segments"][:2]
+    if first["reason"] != "a process named by --block-process is running" or second["start_step"] != first["end_step"]:
+        return "the second sweep run's segments changed"
+    return f"The second sweep run stopped at step {first['end_step']} of {doc['steps']:,} for a named process and resumed there"
+
+
 # Each entry: the exact README text, and the same text rebuilt from the records.
 MEASURED = [
     ("every size trained faster than predicted",
@@ -156,6 +165,7 @@ MEASURED = [
      lambda: sweep_run(SECOND_SWEEP_RUN, "S1")),
     ("4.1732 nats per token over the whole FineWeb validation shard after 1.030 billion tokens, 20 tokens per parameter",
      lambda: sweep_run(THIRD_SWEEP_RUN, "S2")),
+    ("The second sweep run stopped at step 250 of 4,630 for a named process and resumed there", second_run_stop),
     ("finds no other set above 5% in either corpus",
      lambda: f"finds no other set above {percent(contamination()['flag_fraction'])} in either corpus"
              if no_other_set_flagged() and flagged(sciq_edu()) else "the flagged sets changed"),
