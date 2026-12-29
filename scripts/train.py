@@ -30,8 +30,9 @@ over the whole shard, every token but the first as a target. With
 `--weights-dir` it saves bfloat16 weights at every step of the protocol's
 induction schedule that the run reaches, and at its last step. A resumed
 segment must ask for the same records as the run's first one. Each segment takes an environment record when it starts. When the
-run finishes, the script writes `results/<name>.json` from the checkpoint's
-history. A later start that finds the run finished and the results file
+run finishes, the script writes `<name>.json` from the checkpoint's history
+into `--results-dir`, which is `results/` unless the option names another
+folder. A later start that finds the run finished and the results file
 missing writes it from the checkpoint without touching the card.
 
 With `--rebuild-results` and the run's own arguments, the script writes the
@@ -218,16 +219,18 @@ def weight_steps(total_steps: int) -> frozenset[int]:
     return frozenset(s for s in induction_checkpoint_steps() if s <= total_steps) | {total_steps}
 
 
-def write_run_results(checkpoint: Path, name: str, log, *, rebuild: bool = False) -> bool:
-    """Write results/<name>.json from a finished checkpoint, and say whether a file was written.
+def write_run_results(checkpoint: Path, name: str, log, *, rebuild: bool = False,
+                      results_dir: Path | None = None) -> bool:
+    """Write <name>.json into results_dir, `results/` by default, from a finished checkpoint, and say whether a file was written.
 
     With `rebuild` the stop reasons that name something on the machine are
     reduced to their kind and the file records the commit doing it, which
     must have no change to tracked files.
     """
-    if (RESULTS_DIR / f"{name}.json").exists():
+    results_dir = results_dir or RESULTS_DIR
+    if (results_dir / f"{name}.json").exists():
         if rebuild:
-            log(f"no results file: {RESULTS_DIR / f'{name}.json'} already exists")
+            log(f"no results file: {results_dir / f'{name}.json'} already exists")
         return False
     try:
         rebuilt_by = None
@@ -236,7 +239,7 @@ def write_run_results(checkpoint: Path, name: str, log, *, rebuild: bool = False
             if dirty:
                 raise ValueError("tracked files differ from the commit, so it would not name the code that ran")
         payload, environment = run_results(checkpoint, rebuilt_by=rebuilt_by)
-        path = write_results(name, payload, environment=environment, results_dir=RESULTS_DIR)
+        path = write_results(name, payload, environment=environment, results_dir=results_dir)
     except (ValueError, RuntimeError) as exc:  # git_revision raises RuntimeError when git cannot be read
         log(f"no results file: {exc}")
         return False
@@ -263,6 +266,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--val-shard", type=Path, help="the validation shard, for the loss every 250 steps and at the end")
     ap.add_argument("--weights-dir", type=Path, help="where the bfloat16 weights of the induction schedule go")
     ap.add_argument("--results-name", help="name of the results file, by default train-<size>-seed<seed>-steps<steps>")
+    ap.add_argument("--results-dir", type=Path,
+                    help="the folder the results file goes into, by default results/ in the repository")
     ap.add_argument("--rebuild-results", action="store_true",
                     help="write the results file of a finished run whose segments named what stopped them, and train nothing")
     return ap
@@ -291,10 +296,10 @@ def main(argv: list[str] | None = None) -> int:
         if done is None:
             log("no results file: the checkpoint does not hold the finished run these arguments describe")
             return 1
-        return FINISHED if write_run_results(args.checkpoint, results_name, log, rebuild=True) else 1
+        return FINISHED if write_run_results(args.checkpoint, results_name, log, rebuild=True, results_dir=args.results_dir) else 1
     if done is not None:
         log(f"already finished at step {done}, nothing to do")
-        write_run_results(args.checkpoint, results_name, log)
+        write_run_results(args.checkpoint, results_name, log, results_dir=args.results_dir)
         return FINISHED
     check = preflight(args, cfg, shards)
     if check.reason():
@@ -321,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             append_lock(args.lock_file, "free", args.job_name, "training segment done")
     if why != "finished":
         return STOPPED
-    write_run_results(args.checkpoint, results_name, log)
+    write_run_results(args.checkpoint, results_name, log, results_dir=args.results_dir)
     return FINISHED
 
 

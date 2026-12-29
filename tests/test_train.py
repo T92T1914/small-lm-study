@@ -716,6 +716,35 @@ def test_the_script_writes_the_results_file_when_the_run_finishes(long_shards, t
     assert (tmp_path / "results" / "tiny.json").read_bytes() == written
 
 
+def test_the_results_file_goes_to_the_folder_results_dir_names(long_shards, tmp_path, monkeypatch, capsys):
+    shards, val = long_shards
+    mod = load_script()
+    monkeypatch.setattr(mod, "RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setitem(mod.SIZES, "S1", TINY)
+    monkeypatch.setattr(mod, "TrainConfig", lambda **kw: TrainConfig(**kw, batch_tokens=4 * 32 * 2, micro_batch=4))
+    records = mod.RunRecords
+    monkeypatch.setattr(mod, "RunRecords", lambda **kw: records(**kw, val_tokens=256))
+    folder = tmp_path / "runs" / "tiny"
+    args = ["--size", "S1", "--steps", "2", "--shards", *map(str, shards), "--checkpoint", str(tmp_path / "c.pt"),
+            "--idle-minutes", "0", "--val-shard", str(val), "--results-name", "tiny", "--results-dir", str(folder)]
+    assert mod.main(args) == mod.FINISHED
+    assert [f.name for f in folder.iterdir()] == ["tiny.json"]
+    assert not (tmp_path / "results").exists()
+    written = (folder / "tiny.json").read_bytes()
+
+    # The same checkpoint written to the default folder gives the same bytes.
+    assert mod.write_run_results(tmp_path / "c.pt", "tiny", lambda s: None)
+    assert (tmp_path / "results" / "tiny.json").read_bytes() == written
+
+    # A later start that finds the file missing writes it again into the named folder, and only there.
+    (folder / "tiny.json").unlink()
+    (tmp_path / "results" / "tiny.json").unlink()
+    assert mod.main(args) == mod.FINISHED
+    assert "already finished at step 2" in capsys.readouterr().out
+    assert (folder / "tiny.json").read_bytes() == written
+    assert list((tmp_path / "results").iterdir()) == []
+
+
 def test_results_need_the_final_validation(long_shards, tmp_path):
     from slm.envrecord import environment_record
     from slm.train import run_results
@@ -877,3 +906,9 @@ def test_the_script_rebuilds_a_results_file_once_from_a_clean_checkout(long_shar
     assert mod.main(rebuild) == 1  # an existing file is never overwritten
     assert "already exists" in capsys.readouterr().out
     assert (tmp_path / "results" / "tiny.json").read_bytes() == written
+    # With --results-dir the rebuild writes into the named folder, the same bytes, and refuses there once it exists.
+    folder = tmp_path / "runs" / "tiny"
+    assert mod.main([*rebuild, "--results-dir", str(folder)]) == mod.FINISHED
+    assert (folder / "tiny.json").read_bytes() == written
+    assert mod.main([*rebuild, "--results-dir", str(folder)]) == 1
+    assert "already exists" in capsys.readouterr().out
